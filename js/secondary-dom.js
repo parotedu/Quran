@@ -1546,64 +1546,19 @@ window.__QURAN_SECONDARY_DOM = {
         </div>
       </div>
     </div>
-  </div>
-
-  <!-- ======================================================================
-       SEARCHABLE RECITER PICKER MODAL (V3.4)
-       ====================================================================== -->
-  <div id="reciter-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-md animate-fadeIn">
-    <div style="background-color: var(--dropdown-bg, #03221a);" class="solid-dropdown-panel max-w-2xl w-full rounded-3xl border border-amber-500/35 shadow-2xl flex flex-col max-h-[86vh] overflow-hidden">
-      <!-- Modal Header -->
-      <div class="p-3.5 sm:p-4 border-b border-emerald-500/20 flex items-center justify-between gap-2 flex-shrink-0">
-        <div class="flex items-center gap-2.5 min-w-0">
-          <div class="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/35 flex items-center justify-center text-amber-400 flex-shrink-0">
-            <i class="fa-solid fa-microphone-lines"></i>
-          </div>
-          <div class="min-w-0">
-            <div class="flex items-center gap-2">
-              <h3 class="font-bold text-sm sm:text-base text-amber-300 truncate">اختر القارئ والرواية</h3>
-              <span id="reciter-modal-count" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/25 flex-shrink-0">50 قارئاً</span>
-            </div>
-            <p class="text-[10px] sm:text-xs text-[var(--text-secondary)] truncate">ابحث بالاسم أو الرواية أو صفّي حسب نوع المصحف</p>
-          </div>
-        </div>
-        <button id="btn-close-reciter-modal" type="button" class="w-8 h-8 rounded-xl bg-emerald-950/70 hover:bg-red-500/20 text-[var(--text-secondary)] hover:text-red-300 border border-emerald-500/20 flex items-center justify-center transition-colors flex-shrink-0" title="إغلاق">
-          <i class="fa-solid fa-xmark"></i>
-        </button>
-      </div>
-
-      <!-- Search & Filter Toolbar -->
-      <div class="p-3 sm:px-4 border-b border-emerald-500/15 space-y-2.5 flex-shrink-0">
-        <div class="relative">
-          <i class="fa-solid fa-magnifying-glass absolute right-3.5 top-1/2 -translate-y-1/2 text-amber-400/80 text-xs pointer-events-none"></i>
-          <input id="reciter-search-input" type="text" inputmode="search" autocomplete="off"
-            placeholder="ابحث باسم الشيخ أو الرواية (مثال: الحصري، العفاسي، المنشاوي، ورش، مجود)..."
-            class="w-full pr-9 pl-9 py-2 rounded-xl bg-emerald-950/80 border border-emerald-500/25 focus:border-amber-400 text-xs sm:text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] outline-none transition-colors">
-          <button id="btn-clear-reciter-search" type="button" class="hidden absolute left-2.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-lg text-[var(--text-secondary)] hover:text-amber-300 flex items-center justify-center text-xs" title="مسح البحث">
-            <i class="fa-solid fa-circle-xmark"></i>
-          </button>
-        </div>
-
-        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          <button type="button" data-reciter-filter="all" class="reciter-filter-pill active px-3 py-1 rounded-xl text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap transition-all">الكل</button>
-          <button type="button" data-reciter-filter="full" class="reciter-filter-pill px-3 py-1 rounded-xl text-[11px] font-semibold bg-emerald-950/60 text-[var(--text-secondary)] border border-emerald-500/20 hover:text-amber-300 whitespace-nowrap transition-all">المصحف الكامل (114)</button>
-          <button type="button" data-reciter-filter="selection" class="reciter-filter-pill px-3 py-1 rounded-xl text-[11px] font-semibold bg-emerald-950/60 text-[var(--text-secondary)] border border-emerald-500/20 hover:text-amber-300 whitespace-nowrap transition-all">تلاوات مختارة</button>
-          <button type="button" data-reciter-filter="riwayat" class="reciter-filter-pill px-3 py-1 rounded-xl text-[11px] font-semibold bg-emerald-950/60 text-[var(--text-secondary)] border border-emerald-500/20 hover:text-amber-300 whitespace-nowrap transition-all">مجود وروايات</button>
-        </div>
-      </div>
-
-      <!-- Reciter Cards Grid -->
-      <div id="reciter-modal-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-2 overflow-y-auto custom-scrollbar p-3 sm:p-4">
-        <!-- Populated dynamically via JS -->
-      </div>
-    </div>
   </div>`
 };
 window.__hydrateSecondaryDom = function() {
   if (window.__secondaryDomHydrated) return;
   window.__secondaryDomHydrated = true;
   const d = window.__QURAN_SECONDARY_DOM;
-  const setHtml = (id, str) => { const el = document.getElementById(id); if (el && !el.children.length) el.innerHTML = str; };
+  const setHtml = (id, str) => {
+    const el = document.getElementById(id);
+    if (el && (!el.children.length || el.hasAttribute('data-loading-placeholder'))) {
+      el.removeAttribute('data-loading-placeholder');
+      el.innerHTML = str;
+    }
+  };
   setHtml("mushaf-view", d.mushaf);
   setHtml("spiritual-view", d.spiritual);
   setHtml("memorial-view", d.memorial);

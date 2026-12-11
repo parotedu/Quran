@@ -1,14 +1,14 @@
 // Service Worker for منصة القرآن الكريم
 // Enables instant offline loading, asset caching, and resilience on poor connections.
 
-const CACHE_NAME = 'quran-platform-v4.2';
+const CACHE_NAME = 'quran-platform-v4.3';
 // Only essential boot-shell files belong in install() so SW activates instantly on weak 2G/3G
 // without stealing bandwidth from audio playback; all secondary assets cache automatically on first use.
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './js/app.min.js?v=4.2',
+  './js/app.min.js?v=4.3',
   './assets/logo.svg?v=4.0'
 ];
 

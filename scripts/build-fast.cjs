@@ -48,11 +48,14 @@ function buildIconsCss() {
   const CORE_ICONS = new Set([
     'play', 'pause', 'heart', 'book-open', 'book-open-reader', 'book-quran',
     'microphone', 'microphone-lines', 'magnifying-glass', 'magnifying-glass-plus',
-    'chevron-down', 'shapes', 'gem', 'kaaba', 'mosque',
-    'list-ol', 'circle-notch', 'circle-dot', 'circle-down', 'check-double',
+    'chevron-down', 'chevron-left', 'shapes', 'gem', 'kaaba', 'mosque',
+    'list-ol', 'list-ul', 'circle-notch', 'circle-dot', 'circle-down', 'circle-check',
+    'circle-xmark', 'circle-exclamation', 'xmark', 'spinner', 'fire',
+    'tower-broadcast', 'shield-halved', 'music', 'expand', 'sun', 'clapperboard',
+    'bolt-lightning', 'hands-praying', 'check-double',
     'graduation-cap', 'arrows-spin', 'forward-step', 'backward-step',
     'rotate-left', 'rotate-right', 'repeat', 'shuffle',
-    'volume-high', 'share-nodes', 'headphones-simple', 'film', 'sliders', 'moon',
+    'volume-high', 'volume-xmark', 'share-nodes', 'headphones-simple', 'film', 'sliders', 'moon',
     'eye-slash'
   ]);
 

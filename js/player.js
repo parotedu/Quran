@@ -262,11 +262,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // V4.0 Fast Startup, Playlist Delegation, Reciter Modal & Slow-Motion BG State
   let reciterModalFilter = 'all';
+  let reciterModalInitialized = false;
   let playlistDelegated = false;
   let playlistRafId = null;
   let secondaryReady = false;
   let secondaryLoadPromise = null;
-  const secondaryQueue = [];
+  let pendingSecondaryAction = null;
+  let pendingSecondaryToken = 0;
+  let pendingSpiritualSubTab = null;
   let quranFontsRequested = false;
   let extraIconsRequested = false;
   const AMBIENT_BG_SCENES = {
@@ -469,8 +472,70 @@ document.addEventListener('DOMContentLoaded', () => {
     mOptBtnResetRound = document.getElementById('m-opt-btn-reset-round');
   }
 
+  function renderViewLoadingPlaceholder(el, label) {
+    if (!el || el.querySelector('.mushaf-page-container, #sp-panel-sebha, #memorial-cards-container, #hadr-player-bar, #video-canvas')) {
+      return;
+    }
+    el.setAttribute('data-loading-placeholder', 'true');
+    el.innerHTML = '';
+    const wrap = document.createElement('div');
+    wrap.className = 'flex-1 flex flex-col items-center justify-center gap-3 p-6 text-center min-h-[260px]';
+    const iconBox = document.createElement('div');
+    iconBox.className = 'w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-400 text-xl';
+    const spinner = document.createElement('i');
+    spinner.className = 'fa-solid fa-spinner fa-spin';
+    iconBox.appendChild(spinner);
+    const title = document.createElement('p');
+    title.className = 'text-sm sm:text-base font-bold text-amber-300';
+    title.textContent = label || 'جاري تجهيز القسم...';
+    const sub = document.createElement('p');
+    sub.className = 'text-[11px] sm:text-xs text-[var(--text-secondary)]';
+    sub.textContent = 'لحظات قليلة ويعمل معك مباشرة';
+    wrap.append(iconBox, title, sub);
+    el.appendChild(wrap);
+  }
+
+  function setPendingActionBanner(label) {
+    let pill = document.getElementById('pending-action-pill');
+    if (!pill) {
+      pill = document.createElement('div');
+      pill.id = 'pending-action-pill';
+      pill.className = 'fixed top-16 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full bg-emerald-950/95 border border-amber-400/50 text-amber-300 text-xs font-bold shadow-xl flex items-center gap-2 pointer-events-none';
+      const icon = document.createElement('i');
+      icon.className = 'fa-solid fa-spinner fa-spin text-amber-400 text-xs';
+      const span = document.createElement('span');
+      span.id = 'pending-action-pill-text';
+      pill.append(icon, span);
+      document.body.appendChild(pill);
+    }
+    const textEl = document.getElementById('pending-action-pill-text');
+    if (textEl) textEl.textContent = label || 'جاري تجهيز الأداة...';
+  }
+
+  function clearPendingActionBanner() {
+    const pill = document.getElementById('pending-action-pill');
+    if (pill) pill.remove();
+    document.querySelectorAll('.opacity-70[data-sec-pending]').forEach(el => {
+      el.classList.remove('opacity-70');
+      el.removeAttribute('data-sec-pending');
+    });
+  }
+
+  function cancelPendingSecondaryAction() {
+    pendingSecondaryToken++;
+    pendingSecondaryAction = null;
+    clearPendingActionBanner();
+  }
+
   function hydrateSecondaryOnce() {
     if (secondaryReady) return;
+    ['mushaf-view', 'spiritual-view', 'memorial-view', 'hadr-view'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el && el.hasAttribute('data-loading-placeholder')) {
+        el.removeAttribute('data-loading-placeholder');
+        el.innerHTML = '';
+      }
+    });
     if (typeof window.__hydrateSecondaryDom === 'function') {
       window.__hydrateSecondaryDom();
     }
@@ -480,32 +545,43 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     populateMushafSurahSelect();
     applyMushafFontSize();
-    initReciterPickerModal();
     attachSecondaryListeners();
     initV2Features();
     secondaryReady = true;
-    while (secondaryQueue.length > 0) {
-      const fn = secondaryQueue.shift();
-      try { fn(); } catch (e) {}
+    clearPendingActionBanner();
+    const latestAction = pendingSecondaryAction;
+    pendingSecondaryAction = null;
+    if (typeof latestAction === 'function') {
+      try { latestAction(); } catch (e) {}
     }
   }
 
-  function ensureSecondaryLoaded(onReady) {
+  function ensureSecondaryLoaded(onReady, opts = {}) {
     if (secondaryReady) {
-      if (onReady) onReady();
+      clearPendingActionBanner();
+      if (typeof onReady === 'function') onReady();
       return;
     }
-    if (onReady) secondaryQueue.push(onReady);
+    if (typeof onReady === 'function') {
+      pendingSecondaryToken++;
+      const actionToken = pendingSecondaryToken;
+      pendingSecondaryAction = () => {
+        if (actionToken === pendingSecondaryToken) onReady();
+      };
+    }
     if (typeof window.__hydrateSecondaryDom === 'function') {
       hydrateSecondaryOnce();
       return;
     }
     ensureSecondaryIconsLoaded();
-    ensureQuranFontsLoaded();
+    if (opts.immediateFonts) ensureQuranFontsLoaded();
     if (!secondaryLoadPromise) {
       secondaryLoadPromise = new Promise((resolve, reject) => {
         const script = document.createElement('script');
-        script.src = 'js/secondary.min.js?v=4.2';
+        script.src = 'js/secondary.min.js?v=4.3';
+        if ('fetchPriority' in script) {
+          script.fetchPriority = (opts.highPriority || onReady) ? 'high' : 'low';
+        }
         script.onload = resolve;
         script.onerror = reject;
         document.body.appendChild(script);
@@ -513,8 +589,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     secondaryLoadPromise.then(() => {
       hydrateSecondaryOnce();
+      if (!opts.deferFonts && !quranFontsRequested) {
+        setTimeout(() => ensureQuranFontsLoaded(), 250);
+      }
     }).catch(() => {
       secondaryLoadPromise = null;
+      cancelPendingSecondaryAction();
       showToast('تعذر تحميل الأدوات الإضافية، يرجى التحقق من الاتصال.', 'error');
     });
   }
@@ -604,37 +684,28 @@ document.addEventListener('DOMContentLoaded', () => {
     handleResize();
     window.addEventListener('resize', handleResize);
 
-    // 10. Network-aware idle preload: never compete with slow networks or initial audio buffering
+    // 10. Network-aware early preload right after interactive core boots (never stalls slow audio)
     let idlePreloadRetries = 0;
     const runIdleBackgroundWarmup = () => {
       const net = getNetworkProfile();
-      if (net.isUltraSlow || document.hidden) return;
+      if (net.isUltraSlow || document.hidden || secondaryReady) return;
       const activeAudioEl = typeof getPlaybackAudio === 'function' ? getPlaybackAudio() : audio;
-      // If user clicked Play immediately, let audio get 100% bandwidth first before secondary bundles
-      if (isPlaying && activeAudioEl && activeAudioEl.readyState < 3 && idlePreloadRetries < 5) {
+      // If user clicked Play immediately, yield briefly so audio buffers first
+      if (isPlaying && activeAudioEl && activeAudioEl.readyState < 3 && idlePreloadRetries < 4) {
         idlePreloadRetries++;
-        setTimeout(runIdleBackgroundWarmup, 900);
+        setTimeout(runIdleBackgroundWarmup, 800);
         return;
       }
-      ensureSecondaryLoaded();
+      ensureSecondaryLoaded(null, { highPriority: false, deferFonts: net.isSlow });
       ensureSecondaryIconsLoaded();
-      ensureQuranFontsLoaded();
       if (!net.isSlow && audio && audio.preload === 'none') {
         audio.preload = 'metadata';
       }
     };
-    window.addEventListener('load', () => {
-      const net = getNetworkProfile();
-      if (net.isUltraSlow) return; // Ultra-low-data mode loads secondary views strictly on demand
-      const delayMs = net.isSlow ? 1600 : 520;
-      setTimeout(() => {
-        if (typeof window.requestIdleCallback === 'function') {
-          window.requestIdleCallback(() => runIdleBackgroundWarmup(), { timeout: 1400 });
-        } else {
-          runIdleBackgroundWarmup();
-        }
-      }, delayMs);
-    });
+    const netNow = getNetworkProfile();
+    if (!netNow.isUltraSlow) {
+      setTimeout(() => runIdleBackgroundWarmup(), netNow.isSlow ? 180 : 90);
+    }
   }
 
   // --- Responsive View Switching Logic ---
@@ -662,13 +733,13 @@ document.addEventListener('DOMContentLoaded', () => {
   function switchView(targetView, shouldScroll = true) {
     window.switchView = switchView;
     currentView = targetView;
-    if (targetView !== 'player' && targetView !== 'playlist') {
-      ensureQuranFontsLoaded();
+    const isSecondarySection = targetView !== 'player' && targetView !== 'playlist' && targetView !== 'video';
+    if (!isSecondarySection) {
+      cancelPendingSecondaryAction();
+      pendingSpiritualSubTab = null;
+    } else {
       ensureSecondaryIconsLoaded();
-      if (targetView !== 'video' && !secondaryReady) {
-        ensureSecondaryLoaded(() => switchView(targetView, shouldScroll));
-        return;
-      }
+      if (targetView === 'mushaf' || targetView === 'memorial') ensureQuranFontsLoaded();
     }
     const isDesktop = window.innerWidth >= 1024;
 
@@ -725,45 +796,23 @@ document.addEventListener('DOMContentLoaded', () => {
     // Mini Player stays hidden in full-screen 'player' or 'hadr' (which has its dedicated dock)
     const canShowMini = syncMiniPlayerVisibility(targetView);
 
-    if (targetView === 'mushaf') {
-      if (navBtnMushaf) navBtnMushaf.className = tabActive;
-      mushafView.classList.remove('hidden');
-      if (canShowMini) syncMiniPlayerVisibility(targetView);
-      loadSurahMushaf(SURAHS[currentIndex].id);
-      if (isMemorizationMode) {
-        loadSurahTimestamps(SURAHS[currentIndex].id);
-        setTimeout(() => updateLiveMushafAyahHover(), 120);
-      }
-    } else if (targetView === 'spiritual') {
-      if (navBtnSpiritual) navBtnSpiritual.className = tabActive;
-      if (spiritualView) spiritualView.classList.remove('hidden');
-      if (window.ensurePrayerHubLoaded) window.ensurePrayerHubLoaded();
-      updateKhatmaDashboard();
-      // Auto-collapse khatma card on mobile when in Sebha panel to focus 100% on Sebha
-      const khatmaCard = document.getElementById('khatma-dashboard-card');
-      const sebhaPanel = document.getElementById('sp-panel-sebha');
-      if (khatmaCard && sebhaPanel && !sebhaPanel.classList.contains('hidden') && window.innerWidth < 1024) {
-        khatmaCard.classList.add('hidden');
-      }
-    } else if (targetView === 'memorial') {
-      if (memorialView) memorialView.classList.remove('hidden');
-      updateMemorialViewUI();
-    } else if (targetView === 'video') {
-      if (videoStudioView) videoStudioView.classList.remove('hidden');
-      ensureVideoStudioLoaded(() => {
-        if (window.initVideoStudioView) window.initVideoStudioView();
-      });
-    } else if (targetView === 'hadr') {
-      if (hadrView) hadrView.classList.remove('hidden');
-      initHadrView();
-    } else if (targetView === 'playlist' && !isDesktop) {
-      if (navBtnPlaylist) navBtnPlaylist.className = tabActive + ' lg:hidden';
-    } else {
-      if (navBtnPlayer) navBtnPlayer.className = tabActive;
-      playerView.classList.remove('hidden');
-    }
+    const viewLoadingLabels = {
+      mushaf: 'جاري تجهيز المصحف الشريف...',
+      spiritual: 'جاري تجهيز الأذكار والسبحة والقبلة...',
+      memorial: 'جاري تجهيز صفحة الصدقة الجارية...',
+      hadr: 'جاري تجهيز مصحف الحدر...'
+    };
+    const viewElMap = {
+      mushaf: mushafView,
+      spiritual: spiritualView,
+      memorial: memorialView,
+      hadr: hadrView
+    };
 
-    // Update Mobile Glass Navigator Tabs
+    if (targetView === 'mushaf' && navBtnMushaf) navBtnMushaf.className = tabActive;
+    if (targetView === 'spiritual' && navBtnSpiritual) navBtnSpiritual.className = tabActive;
+
+    // Update Mobile Glass Navigator Tabs immediately (<16ms visual acknowledgment)
     const mTabs = [
       { id: 'player', el: mNavPlayer },
       { id: 'mushaf', el: mNavMushaf },
@@ -783,6 +832,76 @@ document.addEventListener('DOMContentLoaded', () => {
         tab.el.classList.add('text-[var(--text-secondary)]');
       }
     });
+
+    if (isSecondarySection && !secondaryReady) {
+      const activeContainer = viewElMap[targetView];
+      if (activeContainer) {
+        activeContainer.classList.remove('hidden');
+        renderViewLoadingPlaceholder(activeContainer, viewLoadingLabels[targetView]);
+      }
+      if (!isDesktop && shouldScroll) {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      ensureSecondaryLoaded(() => {
+        if (currentView === targetView) switchView(targetView, false);
+      }, {
+        highPriority: true,
+        immediateFonts: targetView === 'mushaf' || targetView === 'memorial'
+      });
+      return;
+    }
+
+    if (targetView === 'mushaf') {
+      mushafView.classList.remove('hidden');
+      if (canShowMini) syncMiniPlayerVisibility(targetView);
+      loadSurahMushaf(SURAHS[currentIndex].id);
+      if (isMemorizationMode) {
+        loadSurahTimestamps(SURAHS[currentIndex].id);
+        setTimeout(() => updateLiveMushafAyahHover(), 120);
+      }
+    } else if (targetView === 'spiritual') {
+      if (spiritualView) spiritualView.classList.remove('hidden');
+      if (pendingSpiritualSubTab && typeof window.openSpiritualSubTab === 'function') {
+        const sub = pendingSpiritualSubTab;
+        pendingSpiritualSubTab = null;
+        window.openSpiritualSubTab(sub);
+      } else {
+        if (window.ensurePrayerHubLoaded) window.ensurePrayerHubLoaded();
+      }
+      updateKhatmaDashboard();
+      // Auto-collapse khatma card on mobile when in Sebha panel to focus 100% on Sebha
+      const khatmaCard = document.getElementById('khatma-dashboard-card');
+      const sebhaPanel = document.getElementById('sp-panel-sebha');
+      if (khatmaCard && sebhaPanel && !sebhaPanel.classList.contains('hidden') && window.innerWidth < 1024) {
+        khatmaCard.classList.add('hidden');
+      }
+    } else if (targetView === 'memorial') {
+      if (memorialView) memorialView.classList.remove('hidden');
+      updateMemorialViewUI();
+    } else if (targetView === 'video') {
+      ensureQuranFontsLoaded();
+      ensureSecondaryIconsLoaded();
+      if (videoStudioView) {
+        videoStudioView.classList.remove('hidden');
+        if (typeof window.initVideoStudioView !== 'function') {
+          renderViewLoadingPlaceholder(videoStudioView, 'جاري تجهيز صانع الفيديوهات القرآني...');
+        }
+      }
+      ensureVideoStudioLoaded(() => {
+        if (currentView === 'video' && typeof window.initVideoStudioView === 'function') {
+          if (videoStudioView) videoStudioView.removeAttribute('data-loading-placeholder');
+          window.initVideoStudioView();
+        }
+      });
+    } else if (targetView === 'hadr') {
+      if (hadrView) hadrView.classList.remove('hidden');
+      initHadrView();
+    } else if (targetView === 'playlist' && !isDesktop) {
+      if (navBtnPlaylist) navBtnPlaylist.className = tabActive + ' lg:hidden';
+    } else {
+      if (navBtnPlayer) navBtnPlayer.className = tabActive;
+      playerView.classList.remove('hidden');
+    }
 
     if (!isDesktop && shouldScroll) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -963,7 +1082,63 @@ document.addEventListener('DOMContentLoaded', () => {
     }).join('');
   }
 
+  function ensureReciterModalMounted() {
+    if (document.getElementById('reciter-modal')) return;
+    let root = document.getElementById('reciter-modal-root');
+    if (!root) {
+      root = document.createElement('div');
+      root.id = 'reciter-modal-root';
+      const secRoot = document.getElementById('secondary-modals-root');
+      if (secRoot && secRoot.parentNode) {
+        secRoot.parentNode.insertBefore(root, secRoot);
+      } else {
+        document.body.appendChild(root);
+      }
+    }
+    root.innerHTML = `<div id="reciter-modal" class="fixed inset-0 z-50 hidden flex items-center justify-center p-2.5 sm:p-4 bg-black/80 backdrop-blur-md animate-fadeIn">
+      <div style="background-color: var(--dropdown-bg, #03221a);" class="solid-dropdown-panel max-w-2xl w-full rounded-3xl border border-amber-500/35 shadow-2xl flex flex-col max-h-[86vh] overflow-hidden">
+        <div class="p-3.5 sm:p-4 border-b border-emerald-500/20 flex items-center justify-between gap-2 flex-shrink-0">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div class="w-9 h-9 rounded-xl bg-amber-500/20 border border-amber-500/35 flex items-center justify-center text-amber-400 flex-shrink-0">
+              <i class="fa-solid fa-microphone-lines"></i>
+            </div>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <h3 class="font-bold text-sm sm:text-base text-amber-300 truncate">اختر القارئ والرواية</h3>
+                <span id="reciter-modal-count" class="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/25 flex-shrink-0">${RECITERS.length} قارئاً</span>
+              </div>
+              <p class="text-[10px] sm:text-xs text-[var(--text-secondary)] truncate">ابحث بالاسم أو الرواية أو صفّي حسب نوع المصحف</p>
+            </div>
+          </div>
+          <button id="btn-close-reciter-modal" type="button" class="w-8 h-8 rounded-xl bg-emerald-950/70 hover:bg-red-500/20 text-[var(--text-secondary)] hover:text-red-300 border border-emerald-500/20 flex items-center justify-center transition-colors flex-shrink-0" title="إغلاق">
+            <i class="fa-solid fa-xmark"></i>
+          </button>
+        </div>
+        <div class="p-3 sm:px-4 border-b border-emerald-500/15 space-y-2.5 flex-shrink-0">
+          <div class="relative">
+            <i class="fa-solid fa-magnifying-glass absolute right-3.5 top-1/2 -translate-y-1/2 text-amber-400/80 text-xs pointer-events-none"></i>
+            <input id="reciter-search-input" type="text" inputmode="search" autocomplete="off"
+              placeholder="ابحث باسم الشيخ أو الرواية (مثال: الحصري، العفاسي، المنشاوي، ورش، مجود)..."
+              class="w-full pr-9 pl-9 py-2 rounded-xl bg-emerald-950/80 border border-emerald-500/25 focus:border-amber-400 text-xs sm:text-sm text-[var(--text-primary)] placeholder-[var(--text-secondary)] outline-none transition-colors">
+            <button id="btn-clear-reciter-search" type="button" class="hidden absolute left-2.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-lg text-[var(--text-secondary)] hover:text-amber-300 flex items-center justify-center text-xs" title="مسح البحث">
+              <i class="fa-solid fa-circle-xmark"></i>
+            </button>
+          </div>
+          <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+            <button type="button" data-reciter-filter="all" class="reciter-filter-pill active px-3 py-1 rounded-xl text-[11px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 whitespace-nowrap transition-all">الكل</button>
+            <button type="button" data-reciter-filter="full" class="reciter-filter-pill px-3 py-1 rounded-xl text-[11px] font-semibold bg-emerald-950/60 text-[var(--text-secondary)] border border-emerald-500/20 hover:text-amber-300 whitespace-nowrap transition-all">المصحف الكامل (114)</button>
+            <button type="button" data-reciter-filter="selection" class="reciter-filter-pill px-3 py-1 rounded-xl text-[11px] font-semibold bg-emerald-950/60 text-[var(--text-secondary)] border border-emerald-500/20 hover:text-amber-300 whitespace-nowrap transition-all">تلاوات مختارة</button>
+            <button type="button" data-reciter-filter="riwayat" class="reciter-filter-pill px-3 py-1 rounded-xl text-[11px] font-semibold bg-emerald-950/60 text-[var(--text-secondary)] border border-emerald-500/20 hover:text-amber-300 whitespace-nowrap transition-all">مجود وروايات</button>
+          </div>
+        </div>
+        <div id="reciter-modal-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-2 overflow-y-auto custom-scrollbar p-3 sm:p-4"></div>
+      </div>
+    </div>`;
+  }
+
   function initReciterPickerModal() {
+    if (reciterModalInitialized) return;
+    ensureReciterModalMounted();
     const modal = document.getElementById('reciter-modal');
     const openBtn = document.getElementById('btn-open-reciter-modal');
     const closeBtn = document.getElementById('btn-close-reciter-modal');
@@ -971,6 +1146,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const clearBtn = document.getElementById('btn-clear-reciter-search');
     const grid = document.getElementById('reciter-modal-grid');
     if (!modal || !openBtn) return;
+    reciterModalInitialized = true;
 
     const filterPills = modal.querySelectorAll('.reciter-filter-pill');
     const closeModal = () => modal.classList.add('hidden');
@@ -1436,7 +1612,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!videoStudioLoadPromise) {
       videoStudioLoadPromise = new Promise((resolve, reject) => {
         const script = document.createElement('script');
-        script.src = 'js/video-studio.min.js?v=4.2';
+        script.src = 'js/video-studio.min.js?v=4.3';
+        if ('fetchPriority' in script) script.fetchPriority = 'high';
         script.onload = resolve;
         script.onerror = reject;
         document.body.appendChild(script);
@@ -2469,19 +2646,26 @@ document.addEventListener('DOMContentLoaded', () => {
         });
       }
 
+      const openSpiritualService = (subTab) => {
+        if (!secondaryReady) pendingSpiritualSubTab = subTab;
+        switchView('spiritual');
+        if (secondaryReady) {
+          if (typeof window.openSpiritualSubTab === 'function') {
+            window.openSpiritualSubTab(subTab);
+          } else {
+            const fallbackTabBtn = document.getElementById(`sp-tab-${subTab}`);
+            if (fallbackTabBtn) fallbackTabBtn.click();
+          }
+        }
+        servicesDropdown.classList.add('hidden');
+        if (servicesMenuArrow) servicesMenuArrow.classList.remove('rotate-180');
+      };
+
       const dropdownBtnAzkar = document.getElementById('dropdown-btn-azkar');
       if (dropdownBtnAzkar) {
         dropdownBtnAzkar.addEventListener('click', (e) => {
           e.stopPropagation();
-          switchView('spiritual');
-          if (typeof window.openSpiritualSubTab === 'function') {
-            window.openSpiritualSubTab('azkar');
-          } else {
-            const spTabAzkar = document.getElementById('sp-tab-azkar');
-            if (spTabAzkar) spTabAzkar.click();
-          }
-          servicesDropdown.classList.add('hidden');
-          if (servicesMenuArrow) servicesMenuArrow.classList.remove('rotate-180');
+          openSpiritualService('azkar');
         });
       }
 
@@ -2489,15 +2673,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (dropdownBtnSebha) {
         dropdownBtnSebha.addEventListener('click', (e) => {
           e.stopPropagation();
-          switchView('spiritual');
-          if (typeof window.openSpiritualSubTab === 'function') {
-            window.openSpiritualSubTab('sebha');
-          } else {
-            const spTabSebha = document.getElementById('sp-tab-sebha');
-            if (spTabSebha) spTabSebha.click();
-          }
-          servicesDropdown.classList.add('hidden');
-          if (servicesMenuArrow) servicesMenuArrow.classList.remove('rotate-180');
+          openSpiritualService('sebha');
         });
       }
 
@@ -2505,15 +2681,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (dropdownBtnPrayer) {
         dropdownBtnPrayer.addEventListener('click', (e) => {
           e.stopPropagation();
-          switchView('spiritual');
-          if (typeof window.openSpiritualSubTab === 'function') {
-            window.openSpiritualSubTab('prayer');
-          } else {
-            const spTabPrayer = document.getElementById('sp-tab-prayer');
-            if (spTabPrayer) spTabPrayer.click();
-          }
-          servicesDropdown.classList.add('hidden');
-          if (servicesMenuArrow) servicesMenuArrow.classList.remove('rotate-180');
+          openSpiritualService('prayer');
         });
       }
 
@@ -3113,8 +3281,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
 
-    // Early click hydration replay if user interacts before idle load finishes
-    ['btn-open-reciter-modal', 'btn-bg-scene', 'btn-bg-scene-mobile', 'btn-sleep-ambience',
+    // Immediate core Reciter Modal controller (zero wait on secondary.min.js)
+    initReciterPickerModal();
+
+    // Single latest-intent hydration handler if user opens secondary modals before background load finishes
+    ['btn-bg-scene', 'btn-bg-scene-mobile', 'btn-sleep-ambience',
       'btn-player-radio', 'btn-header-radio', 'btn-open-player-tools', 'btn-player-memorize', 'btn-ab-loop',
       'btn-spatial-settings'].forEach(btnId => {
       const el = document.getElementById(btnId);
@@ -3122,17 +3293,39 @@ document.addEventListener('DOMContentLoaded', () => {
       el.addEventListener('click', (e) => {
         if (!secondaryReady) {
           e.stopImmediatePropagation();
-          ensureSecondaryLoaded(() => el.click());
+          clearPendingActionBanner();
+          el.classList.add('opacity-70');
+          el.setAttribute('data-sec-pending', '1');
+          setPendingActionBanner('جاري تجهيز الأداة...');
+          ensureSecondaryLoaded(() => {
+            el.classList.remove('opacity-70');
+            el.removeAttribute('data-sec-pending');
+            el.click();
+          }, { highPriority: true });
         }
       });
     });
     const svcBtn = document.getElementById('btn-services-menu');
-    if (svcBtn) svcBtn.addEventListener('click', () => { if (!secondaryReady) ensureSecondaryLoaded(); });
+    if (svcBtn) svcBtn.addEventListener('click', () => {
+      if (!secondaryReady) ensureSecondaryLoaded(null, { highPriority: true, deferFonts: true });
+    });
 
     // V4.1 Instant Core Controls (Work immediately at first paint without waiting for secondary DOM)
     initSpatialAudioQuickControls();
     initTabletImmersionController();
     initLockScreenAudioResilience();
+
+    // Hand off cleanly from pre-boot inline capture to interactive app (only latest clicked target runs once)
+    window.__quranBootReady = true;
+    const earlyPill = document.getElementById('early-boot-pill');
+    if (earlyPill) earlyPill.remove();
+    const pendingEarlyEl = window.__earlyPendingEl;
+    window.__earlyPendingEl = null;
+    if (pendingEarlyEl && pendingEarlyEl.isConnected && pendingEarlyEl.id !== 'btn-services-menu') {
+      requestAnimationFrame(() => {
+        try { pendingEarlyEl.click(); } catch (e) {}
+      });
+    }
   }
 
   function attachSecondaryListeners() {
@@ -4542,7 +4735,7 @@ document.addEventListener('DOMContentLoaded', () => {
     extraIconsRequested = true;
     const link = document.createElement('link');
     link.rel = 'stylesheet';
-    link.href = 'css/icons-extra.min.css?v=4.2';
+    link.href = 'css/icons-extra.min.css?v=4.3';
     document.head.appendChild(link);
   }
 
