@@ -2,22 +2,14 @@
 // Enables instant offline loading, asset caching, and resilience on poor connections.
 
 const CACHE_NAME = 'quran-platform-v4.2';
+// Only essential boot-shell files belong in install() so SW activates instantly on weak 2G/3G
+// without stealing bandwidth from audio playback; all secondary assets cache automatically on first use.
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
-  './favicon.ico?v=4.0',
-  './assets/logo.svg?v=4.0',
   './js/app.min.js?v=4.2',
-  './js/secondary.min.js?v=4.2',
-  './css/icons-extra.min.css?v=4.2',
-  './assets/fonts/tajawal-400-ar.woff2',
-  './assets/fonts/tajawal-700-ar.woff2',
-  './assets/favicon-32.png?v=4.0',
-  './assets/favicon-16.png?v=4.0',
-  './assets/icon-192.png',
-  './assets/icon-512.png',
-  './assets/apple-touch-icon.png?v=4.0'
+  './assets/logo.svg?v=4.0'
 ];
 
 const MEDIA_HOST_MARKERS = [
@@ -48,10 +40,9 @@ function isImmutableStaticRequest(url) {
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      // Cache each core asset independently so one slow/failed file on 2G doesn't drop the rest
       return Promise.allSettled(
         CORE_ASSETS.map((assetUrl) =>
-          fetchWithTimeout(new Request(assetUrl, { cache: 'reload' }), 8000)
+          fetchWithTimeout(new Request(assetUrl), 3500)
             .then((res) => (res && res.ok ? cache.put(assetUrl, res) : null))
             .catch(() => null)
         )
