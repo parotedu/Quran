@@ -1452,12 +1452,111 @@ window.__mountSecondaryLogic = function(__B) {
   // HADR MEMORIZATION & FAST REVISION ENGINE (مصحف الحدر لمراجعة وتثبيت الحُفّاظ)
   // ==========================================================================
   window.initHadrView = initHadrView;
+  function getHadrRawEl() {
+    return document.getElementById('hadr-audio');
+  }
+  function getHadrSpatialEl() {
+    return document.getElementById('hadr-spatial-deck');
+  }
+  function getHadrPlaybackEl() {
+    if (__B.hadrSpatialDeckActive) {
+      const sp = getHadrSpatialEl();
+      if (sp) return sp;
+    }
+    return getHadrRawEl();
+  }
+  let hadrUserInitiatedPause = false;
+  let hadrSuspendedOnLock = false;
+  let hadrLockFallbackTimer = null;
+  let hadrPendingResumeTime = 0;
+
+  async function syncHadrSpatialDeck(enable, autoplay = null) {
+    const rawEl = getHadrRawEl();
+    const spEl = getHadrSpatialEl();
+    if (!rawEl || !spEl) {
+      __B.hadrSpatialDeckActive = false;
+      return false;
+    }
+    const fromEl = getHadrPlaybackEl();
+    const curSrc = fromEl ? (fromEl.getAttribute('src') || '') : '';
+    const savedPos = (fromEl && isFinite(fromEl.currentTime) && fromEl.currentTime > 0.25) ? fromEl.currentTime : 0;
+    const wasPlaying = autoplay !== null ? autoplay : Boolean(fromEl && !fromEl.paused && curSrc);
+
+    if (!enable) {
+      hadrSuspendedOnLock = false;
+      if (hadrLockFallbackTimer) { clearTimeout(hadrLockFallbackTimer); hadrLockFallbackTimer = null; }
+      __B.hadrSpatialDeckActive = false;
+      if (fromEl === spEl) {
+        try { spEl.pause(); spEl.removeAttribute('src'); spEl.load(); } catch (e) {}
+        if (curSrc) {
+          hadrPendingResumeTime = savedPos;
+          prepareElementCorsForSpatial(rawEl, curSrc);
+          rawEl.src = curSrc;
+          rawEl.playbackRate = __B.hadrPlaybackSpeed;
+          if (wasPlaying) {
+            hadrUserInitiatedPause = false;
+            rawEl.play().catch(() => {});
+          }
+        }
+      }
+      return true;
+    }
+
+    if (curSrc && __B.isCorsAudioUrlKnownSafe && !__B.isCorsAudioUrlKnownSafe(curSrc)) {
+      const ok = __B.probeCorsAudioSupport ? await __B.probeCorsAudioSupport(curSrc) : false;
+      if (!ok) return false;
+    }
+    const attached = await attachMediaElementToSpatialGraph(spEl);
+    if (!attached) return false;
+
+    __B.hadrSpatialDeckActive = true;
+    if (fromEl === rawEl && curSrc) {
+      try { rawEl.pause(); rawEl.removeAttribute('src'); rawEl.load(); } catch (e) {}
+      hadrPendingResumeTime = savedPos;
+      prepareElementCorsForSpatial(spEl, curSrc);
+      spEl.src = curSrc;
+      spEl.playbackRate = __B.hadrPlaybackSpeed;
+      if (wasPlaying) {
+        hadrUserInitiatedPause = false;
+        spEl.play().catch(() => {});
+      }
+    }
+    return true;
+  }
+
+  function onHadrVisibilityChange(hidden) {
+    if (hidden) {
+      const spEl = getHadrSpatialEl();
+      const rawEl = getHadrRawEl();
+      if (__B.hadrSpatialDeckActive && spEl && !spEl.paused && !hadrUserInitiatedPause && rawEl) {
+        if (hadrLockFallbackTimer) clearTimeout(hadrLockFallbackTimer);
+        hadrLockFallbackTimer = setTimeout(() => {
+          hadrLockFallbackTimer = null;
+          const ctx = __B.audioCtx;
+          if (!document.hidden || !__B.hadrSpatialDeckActive || hadrUserInitiatedPause) return;
+          if (!ctx || ctx.state !== 'running' || spEl.paused) {
+            hadrSuspendedOnLock = true;
+            syncHadrSpatialDeck(false, true);
+          }
+        }, 420);
+      }
+    } else {
+      if (hadrLockFallbackTimer) { clearTimeout(hadrLockFallbackTimer); hadrLockFallbackTimer = null; }
+      if (hadrSuspendedOnLock && __B.spatialEnabled) {
+        hadrSuspendedOnLock = false;
+        const curEl = getHadrPlaybackEl();
+        syncHadrSpatialDeck(true, Boolean(curEl && !curEl.paused));
+      }
+    }
+  }
+
   function initHadrView() {
     window.initHadrView = initHadrView;
     const hadrView = document.getElementById('hadr-view');
     if (!hadrView) return;
 
-    const hadrAudio = document.getElementById('hadr-audio');
+    const hadrAudioRaw = getHadrRawEl();
+    const hadrSpatialRaw = getHadrSpatialEl();
     const reciterSelect = document.getElementById('hadr-reciter-select');
     const btnBack = document.getElementById('hadr-btn-back');
     const tabSurahs = document.getElementById('hadr-tab-surahs');
@@ -1490,7 +1589,8 @@ window.__mountSecondaryLogic = function(__B) {
         reciterSelect.addEventListener('change', () => {
           __B.currentHadrReciterId = reciterSelect.value;
           updateHadrNowPlayingUI();
-          if (hadrAudio && !hadrAudio.paused) {
+          const activeHadr = getHadrPlaybackEl();
+          if (activeHadr && !activeHadr.paused) {
             playHadrSurah(__B.currentHadrSurahId, true);
           }
         });
@@ -1546,7 +1646,7 @@ window.__mountSecondaryLogic = function(__B) {
           chip.classList.add('bg-amber-500/20', 'text-amber-300', 'font-bold');
           chip.classList.remove('text-slate-300');
           __B.hadrPlaybackSpeed = parseFloat(chip.getAttribute('data-speed')) || 1.0;
-          if (hadrAudio) hadrAudio.playbackRate = __B.hadrPlaybackSpeed;
+          [hadrAudioRaw, hadrSpatialRaw].forEach(el => { if (el) el.playbackRate = __B.hadrPlaybackSpeed; });
           showToast(`سرعة تلاوة الحدر: ${__B.hadrPlaybackSpeed}x`);
         });
       });
@@ -1571,14 +1671,20 @@ window.__mountSecondaryLogic = function(__B) {
       // 7. Dock controls
       if (playBtn) {
         playBtn.addEventListener('click', () => {
-          if (!hadrAudio.src) {
+          const activeHadr = getHadrPlaybackEl();
+          if (!activeHadr || !activeHadr.getAttribute('src')) {
             playHadrSurah(__B.currentHadrSurahId, true);
-          } else if (hadrAudio.paused) {
-            hadrAudio.play().then(() => {
+          } else if (activeHadr.paused) {
+            hadrUserInitiatedPause = false;
+            if (__B.spatialGraphReady && __B.audioCtx && (__B.audioCtx.state === 'suspended' || __B.audioCtx.state === 'interrupted')) {
+              __B.audioCtx.resume().catch(() => {});
+            }
+            activeHadr.play().then(() => {
               if (playIcon) playIcon.className = 'fa-solid fa-pause';
             }).catch(() => {});
           } else {
-            hadrAudio.pause();
+            hadrUserInitiatedPause = true;
+            activeHadr.pause();
             if (playIcon) playIcon.className = 'fa-solid fa-play';
           }
         });
@@ -1602,20 +1708,23 @@ window.__mountSecondaryLogic = function(__B) {
 
       if (back10Btn) {
         back10Btn.addEventListener('click', () => {
-          if (hadrAudio) hadrAudio.currentTime = Math.max(0, hadrAudio.currentTime - 10);
+          const activeHadr = getHadrPlaybackEl();
+          if (activeHadr) activeHadr.currentTime = Math.max(0, activeHadr.currentTime - 10);
         });
       }
 
       if (fwd10Btn) {
         fwd10Btn.addEventListener('click', () => {
-          if (hadrAudio) hadrAudio.currentTime = Math.min(hadrAudio.duration || 0, hadrAudio.currentTime + 10);
+          const activeHadr = getHadrPlaybackEl();
+          if (activeHadr) activeHadr.currentTime = Math.min(activeHadr.duration || 0, activeHadr.currentTime + 10);
         });
       }
 
       if (seekBar) {
         seekBar.addEventListener('input', () => {
-          if (hadrAudio && hadrAudio.duration) {
-            hadrAudio.currentTime = (seekBar.value / 100) * hadrAudio.duration;
+          const activeHadr = getHadrPlaybackEl();
+          if (activeHadr && activeHadr.duration) {
+            activeHadr.currentTime = (seekBar.value / 100) * activeHadr.duration;
           }
         });
       }
@@ -1631,17 +1740,28 @@ window.__mountSecondaryLogic = function(__B) {
         });
       }
 
-      if (hadrAudio) {
-        hadrAudio.addEventListener('timeupdate', () => {
-          if (!hadrAudio.duration) return;
-          const pct = (hadrAudio.currentTime / hadrAudio.duration) * 100;
+      const bindHadrDeckEvents = (deckEl) => {
+        if (!deckEl) return;
+
+        deckEl.addEventListener('loadedmetadata', () => {
+          if (deckEl !== getHadrPlaybackEl()) return;
+          if (hadrPendingResumeTime > 0.5 && isFinite(deckEl.duration) && hadrPendingResumeTime < deckEl.duration - 1.5) {
+            const p = hadrPendingResumeTime;
+            hadrPendingResumeTime = 0;
+            try { deckEl.currentTime = p; } catch (e) {}
+          }
+        });
+
+        deckEl.addEventListener('timeupdate', () => {
+          if (deckEl !== getHadrPlaybackEl() || !deckEl.duration) return;
+          const pct = (deckEl.currentTime / deckEl.duration) * 100;
           if (seekBar) seekBar.value = pct;
-          if (currentTimeEl) currentTimeEl.innerText = formatTime(hadrAudio.currentTime);
-          if (totalTimeEl) totalTimeEl.innerText = formatTime(hadrAudio.duration);
+          if (currentTimeEl) currentTimeEl.innerText = formatTime(deckEl.currentTime);
+          if (totalTimeEl) totalTimeEl.innerText = formatTime(deckEl.duration);
 
           if (__B.activeMiniEngine === 'hadr') {
-            const cur = Math.floor(hadrAudio.currentTime);
-            const dur = Math.floor(hadrAudio.duration);
+            const cur = Math.floor(deckEl.currentTime);
+            const dur = Math.floor(deckEl.duration);
             if (miniSeekSlider && !miniSeekSlider.classList.contains('user-dragging')) {
               miniSeekSlider.max = dur;
               miniSeekSlider.disabled = false;
@@ -1654,34 +1774,51 @@ window.__mountSecondaryLogic = function(__B) {
           }
         });
 
-        hadrAudio.addEventListener('play', () => {
+        deckEl.addEventListener('play', () => {
+          if (deckEl !== getHadrPlaybackEl()) return;
+          hadrUserInitiatedPause = false;
           __B.activeMiniEngine = 'hadr';
           if (playIcon) playIcon.className = 'fa-solid fa-pause';
-          // Sync-pause main player cleanly so __B.isPlaying stays false and main mini-player never hijacks Hadr
-          if (__B.isPlaying || (audio && !audio.paused)) {
-            pauseAudio();
+          if (__B.isPlaying || (__B.audio && !__B.audio.paused)) {
+            pauseAudio(false);
           }
           syncHadrToMiniPlayer();
           syncMiniPlayerVisibility(__B.currentView);
         });
 
-        hadrAudio.addEventListener('pause', () => {
+        deckEl.addEventListener('pause', () => {
+          if (deckEl !== getHadrPlaybackEl()) return;
+          if (deckEl === hadrSpatialRaw && __B.hadrSpatialDeckActive && !hadrUserInitiatedPause && document.hidden) {
+            onHadrVisibilityChange(true);
+            return;
+          }
           if (playIcon) playIcon.className = 'fa-solid fa-play';
           if (__B.activeMiniEngine === 'hadr') {
             syncHadrToMiniPlayer();
           }
         });
 
-        hadrAudio.addEventListener('ended', () => {
+        deckEl.addEventListener('error', () => {
+          if (deckEl !== getHadrPlaybackEl() || !deckEl.getAttribute('src')) return;
+          tryNextHadrCandidate(deckEl);
+        });
+
+        deckEl.addEventListener('playing', () => {
+          if (deckEl !== getHadrPlaybackEl()) return;
+          if (hadrStallTimer) { clearTimeout(hadrStallTimer); hadrStallTimer = null; }
+        });
+
+        deckEl.addEventListener('ended', () => {
+          if (deckEl !== getHadrPlaybackEl()) return;
           if (hadrRepeatMode === 'loop') {
-            hadrAudio.currentTime = 0;
-            hadrAudio.play().catch(() => {});
+            deckEl.currentTime = 0;
+            deckEl.play().catch(() => {});
             return;
           }
           hadrRepeatCountLeft--;
           if (hadrRepeatCountLeft > 0) {
-            hadrAudio.currentTime = 0;
-            hadrAudio.play().catch(() => {});
+            deckEl.currentTime = 0;
+            deckEl.play().catch(() => {});
             showToast(`تكرار السورة للحفظ: متبقي ${hadrRepeatCountLeft} مرة`);
             return;
           }
@@ -1698,7 +1835,10 @@ window.__mountSecondaryLogic = function(__B) {
             playHadrSurah(__B.currentHadrSurahId + 1, true);
           }
         });
-      }
+      };
+
+      bindHadrDeckEvents(hadrAudioRaw);
+      bindHadrDeckEvents(hadrSpatialRaw);
 
       // Initial Panel Renders
       renderHadrSurahsPanel();
@@ -1713,14 +1853,15 @@ window.__mountSecondaryLogic = function(__B) {
   let hadrAudioCandidateIdx = 0;
   let hadrStallTimer = null;
 
-  function tryNextHadrCandidate(hadrAudio) {
+  function tryNextHadrCandidate(hadrEl) {
     if (hadrStallTimer) { clearTimeout(hadrStallTimer); hadrStallTimer = null; }
     hadrAudioCandidateIdx++;
-    if (hadrAudioCandidateIdx < hadrAudioCandidates.length && hadrAudio) {
-      prepareElementCorsForSpatial(hadrAudio, hadrAudioCandidates[hadrAudioCandidateIdx]);
-      hadrAudio.src = hadrAudioCandidates[hadrAudioCandidateIdx];
-      hadrAudio.playbackRate = __B.hadrPlaybackSpeed;
-      hadrAudio.play().catch(() => {});
+    const target = hadrEl || getHadrPlaybackEl();
+    if (hadrAudioCandidateIdx < hadrAudioCandidates.length && target) {
+      prepareElementCorsForSpatial(target, hadrAudioCandidates[hadrAudioCandidateIdx]);
+      target.src = hadrAudioCandidates[hadrAudioCandidateIdx];
+      target.playbackRate = __B.hadrPlaybackSpeed;
+      target.play().catch(() => {});
       return true;
     }
     showToast('تعذر تحميل تلاوة الحدر حالياً، يرجى التحقق من الإنترنت.', 'error');
@@ -1729,15 +1870,34 @@ window.__mountSecondaryLogic = function(__B) {
     return false;
   }
 
-  function playHadrSurah(surahId, autoPlay = true) {
+  function startHadrProgressWatchdog(hadrEl, baselineEnd = 0, extended = false) {
+    if (hadrStallTimer) { clearTimeout(hadrStallTimer); hadrStallTimer = null; }
+    const isSlow = __B.getNetworkProfile ? __B.getNetworkProfile().isSlow : false;
+    const waitMs = extended ? 6500 : (isSlow ? 12000 : 9000);
+    hadrStallTimer = setTimeout(() => {
+      if (!hadrEl || hadrEl.paused || hadrEl.readyState >= 3) return;
+      const curEnd = __B.getMaxBufferedEnd ? __B.getMaxBufferedEnd(hadrEl) : 0;
+      if (!extended && curEnd > baselineEnd + 0.25) {
+        startHadrProgressWatchdog(hadrEl, curEnd, true);
+        return;
+      }
+      tryNextHadrCandidate(hadrEl);
+    }, waitMs);
+  }
+
+  async function playHadrSurah(surahId, autoPlay = true) {
     __B.currentHadrSurahId = surahId;
+    hadrSuspendedOnLock = false;
+    hadrPendingResumeTime = 0;
     if (autoPlay) {
-      if (__B.isPlaying || (audio && !audio.paused)) {
-        pauseAudio();
+      hadrUserInitiatedPause = false;
+      if (__B.isPlaying || (__B.audio && !__B.audio.paused)) {
+        pauseAudio(false);
       }
       __B.activeMiniEngine = 'hadr';
     }
-    const hadrAudio = document.getElementById('hadr-audio');
+    const rawEl = getHadrRawEl();
+    const spEl = getHadrSpatialEl();
     const reciters = typeof HADR_RECITERS !== 'undefined' ? HADR_RECITERS : [];
     const reciter = reciters.find(r => r.id === __B.currentHadrReciterId) || reciters[0];
     const padded = String(surahId).padStart(3, '0');
@@ -1749,30 +1909,27 @@ window.__mountSecondaryLogic = function(__B) {
     ].filter((u, idx, arr) => u && arr.indexOf(u) === idx);
     hadrAudioCandidateIdx = 0;
 
+    let useSpatialDeck = false;
+    if (__B.spatialEnabled && spEl && hadrAudioCandidates.length > 0 && __B.isCorsAudioUrlKnownSafe && __B.isCorsAudioUrlKnownSafe(hadrAudioCandidates[0])) {
+      useSpatialDeck = await attachMediaElementToSpatialGraph(spEl);
+    }
+    __B.hadrSpatialDeckActive = useSpatialDeck;
+    const hadrAudio = useSpatialDeck ? spEl : rawEl;
+    const idleHadr = useSpatialDeck ? rawEl : spEl;
+    if (idleHadr) {
+      try { idleHadr.pause(); idleHadr.removeAttribute('src'); idleHadr.load(); } catch (e) {}
+    }
+
     if (hadrAudio && hadrAudioCandidates.length > 0) {
-      if (hadrStallTimer) clearTimeout(hadrStallTimer);
-      hadrAudio.onerror = () => {
-        if (!hadrAudio.getAttribute('src')) return;
-        tryNextHadrCandidate(hadrAudio);
-      };
-      hadrAudio.onplaying = () => {
-        if (hadrStallTimer) { clearTimeout(hadrStallTimer); hadrStallTimer = null; }
-      };
+      if (hadrStallTimer) { clearTimeout(hadrStallTimer); hadrStallTimer = null; }
       prepareElementCorsForSpatial(hadrAudio, hadrAudioCandidates[0]);
       hadrAudio.src = hadrAudioCandidates[0];
       hadrAudio.playbackRate = __B.hadrPlaybackSpeed;
-      if (autoPlay && __B.spatialEnabled) {
-        attachMediaElementToSpatialGraph(hadrAudio);
-      }
       if (autoPlay) {
-        if (__B.spatialGraphReady && __B.audioCtx && __B.audioCtx.state === 'suspended') {
+        if (__B.spatialGraphReady && __B.audioCtx && (__B.audioCtx.state === 'suspended' || __B.audioCtx.state === 'interrupted')) {
           __B.audioCtx.resume().catch(() => {});
         }
-        hadrStallTimer = setTimeout(() => {
-          if (!hadrAudio.paused && hadrAudio.readyState < 3) {
-            tryNextHadrCandidate(hadrAudio);
-          }
-        }, 10000);
+        startHadrProgressWatchdog(hadrAudio, 0, false);
         hadrAudio.play().then(() => {
           if (hadrStallTimer) { clearTimeout(hadrStallTimer); hadrStallTimer = null; }
           const playIcon = document.getElementById('hadr-play-icon');
@@ -1980,6 +2137,8 @@ window.__mountSecondaryLogic = function(__B) {
     generateMemorialCard,
     openMemorialModal,
     initHadrView,
-    playHadrSurah
+    playHadrSurah,
+    syncHadrSpatialDeck,
+    onHadrVisibilityChange
   };
 };

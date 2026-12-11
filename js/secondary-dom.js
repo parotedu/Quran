@@ -848,7 +848,7 @@ window.__QURAN_SECONDARY_DOM = {
        V2.0 MODAL 2: SMART SLEEP TIMER & NATURE AMBIENCE MIXER
        ====================================================================== -->
   <div id="sleep-ambience-modal" class="fixed inset-0 z-50 v2-modal-backdrop hidden flex items-center justify-center p-3 sm:p-5">
-    <div class="glass-panel rounded-3xl w-full max-w-md flex flex-col overflow-hidden border border-amber-500/35 shadow-2xl animate-slide-in">
+    <div class="glass-panel rounded-3xl w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden border border-amber-500/35 shadow-2xl animate-slide-in">
       <div class="px-4 py-3 border-b border-emerald-500/15 flex items-center justify-between bg-emerald-950/50">
         <div class="flex items-center gap-2">
           <i class="fa-solid fa-moon text-amber-400"></i>
@@ -859,7 +859,7 @@ window.__QURAN_SECONDARY_DOM = {
         </button>
       </div>
 
-      <div class="p-4 sm:p-5 space-y-4 text-xs">
+      <div class="p-4 sm:p-5 space-y-4 text-xs overflow-y-auto playlist-scroll">
         <!-- Section 1: Smart Sleep Timer -->
         <div>
           <div class="flex items-center justify-between mb-2">

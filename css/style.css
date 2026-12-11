@@ -523,14 +523,17 @@ body {
   overflow: hidden;
 }
 
-/* Fallback only for ultra-short landscape screens (< 500px height) */
-@media (max-height: 500px) {
+/* Fallback cleanly for shorter laptop screens (< 680px height) so dock controls never clip */
+@media (max-height: 680px) {
   #player-view {
     overflow-y: auto !important;
   }
+}
+
+@media (max-height: 580px) {
   .player-disc-container {
-    width: 60px !important;
-    height: 60px !important;
+    width: 64px !important;
+    height: 64px !important;
   }
 }
 
@@ -951,6 +954,66 @@ body.tablet-immersion-restoring .tablet-immersion-hud {
   background: rgba(4, 120, 87, 0.14);
   color: #064e3b;
   border-color: rgba(4, 120, 87, 0.35);
+}
+
+/* Tablet Portrait 2-column Bento Playlist & Centered Mini Player */
+@media (min-width: 640px) and (max-width: 1023px) {
+  #playlist-container {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.55rem;
+    align-content: start;
+  }
+  #playlist-container > .surah-card {
+    margin-bottom: 0 !important;
+  }
+  #playlist-container > :not(.surah-card) {
+    grid-column: 1 / -1;
+  }
+  .mini-player-bar {
+    left: 50% !important;
+    right: auto !important;
+    transform: translateX(-50%);
+    width: min(640px, calc(100vw - 2rem));
+  }
+}
+
+/* Prevent scroll-chaining bounce and add silky touch scrolling across mobile & tablet */
+#playlist-container,
+#mushaf-scroll-area,
+#spiritual-scroll-body,
+#memorial-scroll-area,
+#player-view {
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Larger touch scrubbers for effortless finger seeking on mobile & iPad */
+@media (pointer: coarse) {
+  .range-slider {
+    height: 8px;
+  }
+  .range-slider::-webkit-slider-thumb {
+    width: 20px;
+    height: 20px;
+  }
+  .range-slider::-moz-range-thumb {
+    width: 20px;
+    height: 20px;
+  }
+}
+
+/* Avoid sticky sideways hover artifact on pure touch devices */
+@media (hover: none) {
+  .surah-card:hover {
+    transform: none !important;
+  }
+}
+
+/* Crisp keyboard navigation focus outlines on Laptop / Desktop */
+button:focus-visible, select:focus-visible, input:focus-visible {
+  outline: 2px solid rgba(251, 191, 36, 0.72);
+  outline-offset: 2px;
 }
 
 /* Spatial Surround Toggle Button Active Pulse */

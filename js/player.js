@@ -2,6 +2,7 @@
 document.addEventListener('DOMContentLoaded', () => {
   // --- DOM Elements ---
   const audio = document.getElementById('main-audio');
+  const spatialAudioDeck = document.getElementById('spatial-audio-deck');
   const playlistContainer = document.getElementById('playlist-container');
   const playlistSection = document.getElementById('playlist-section');
   const contentSection = document.getElementById('content-section');
@@ -185,6 +186,36 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentAudioLoadToken = 0;
   let audioStallTimer = null;
   let pendingResumeTime = 0;
+  let watchdogStartBufferedEnd = 0;
+  let watchdogExtendedCount = 0;
+  let slowBufferNoticeToken = 0;
+
+  function getNetworkProfile() {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const saveData = Boolean(conn && conn.saveData);
+    const effectiveType = (conn && conn.effectiveType) || '';
+    const isUltraSlow = saveData || effectiveType === 'slow-2g' || effectiveType === '2g';
+    const isSlow = isUltraSlow || effectiveType === '3g';
+    return { saveData, effectiveType, isSlow, isUltraSlow };
+  }
+
+  function getBufferedAheadSeconds(el) {
+    if (!el || !el.buffered || el.buffered.length === 0) return 0;
+    const cur = el.currentTime || 0;
+    for (let i = 0; i < el.buffered.length; i++) {
+      const start = el.buffered.start(i);
+      const end = el.buffered.end(i);
+      if (cur >= start - 0.5 && cur <= end + 0.5) {
+        return Math.max(0, end - cur);
+      }
+    }
+    return Math.max(0, el.buffered.end(el.buffered.length - 1) - cur);
+  }
+
+  function getMaxBufferedEnd(el) {
+    if (!el || !el.buffered || el.buffered.length === 0) return 0;
+    return el.buffered.end(el.buffered.length - 1) || 0;
+  }
   let abLoopState = 'off'; // 'off' | 'A' | 'AB'
   let abLoopA = 0;
   let abLoopB = 0;
@@ -257,6 +288,62 @@ document.addEventListener('DOMContentLoaded', () => {
   let tabletImmersionActive = false;
   let tabletRestoreTimer = null;
   let spatialEnabled = false; // Strictly OFF by default as requested
+  let spatialDeckActive = false; // True only when #spatial-audio-deck is actively routing through Web Audio
+  let hadrSpatialDeckActive = false;
+  let spatialSuspendedOnLockFallback = false;
+  let userInitiatedPause = false;
+  let mainAudioUnlocked = false;
+  let lockScreenResumeCheckTimer = null;
+  const SILENT_UNLOCK_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+  // Pure #main-audio stays 100% detached from Web Audio so lock-screen playback works natively without page refresh
+  function getPlaybackAudio() {
+    return (spatialDeckActive && spatialAudioDeck) ? spatialAudioDeck : audio;
+  }
+
+  function clearInactiveDeck(activeEl) {
+    const idleEl = activeEl === audio ? spatialAudioDeck : audio;
+    if (!idleEl) return;
+    try {
+      if (!idleEl.paused) idleEl.pause();
+      if (idleEl.getAttribute('src')) {
+        idleEl.removeAttribute('src');
+        idleEl.load();
+      }
+    } catch (e) {}
+  }
+
+  function syncDeckAudioSettings(vol01, isMuted, rate) {
+    [audio, spatialAudioDeck].forEach(el => {
+      if (!el) return;
+      try {
+        if (typeof vol01 === 'number' && isFinite(vol01)) el.volume = vol01;
+        if (typeof isMuted === 'boolean') el.muted = isMuted;
+        if (typeof rate === 'number' && isFinite(rate)) el.playbackRate = rate;
+      } catch (e) {}
+    });
+  }
+
+  function unlockCleanMainAudioForGesture() {
+    if (mainAudioUnlocked || !audio || audio.getAttribute('src')) return;
+    try {
+      mainAudioUnlocked = true;
+      const prevMuted = audio.muted;
+      audio.muted = true;
+      audio.src = SILENT_UNLOCK_WAV;
+      const p = audio.play();
+      if (p && p.then) {
+        p.then(() => {
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.muted = prevMuted;
+        }).catch(() => {
+          audio.removeAttribute('src');
+          audio.muted = prevMuted;
+        });
+      }
+    } catch (e) {}
+  }
   let spatialProfile = localStorage.getItem('quran_spatial_profile') || 'haram';
   let spatialWetLevel = parseInt(localStorage.getItem('quran_spatial_wet') || '56', 10) || 56;
   const spatialSourceMap = new WeakMap();
@@ -418,7 +505,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!secondaryLoadPromise) {
       secondaryLoadPromise = new Promise((resolve, reject) => {
         const script = document.createElement('script');
-        script.src = 'js/secondary.min.js?v=4.1';
+        script.src = 'js/secondary.min.js?v=4.2';
         script.onload = resolve;
         script.onerror = reject;
         document.body.appendChild(script);
@@ -446,9 +533,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // 4. Update Playback Controls UI
     updatePlaybackControlsUI();
 
-    // 5. Restore Volume
+    // 5. Restore Volume across both decks
     const savedVolume = localStorage.getItem('quran_volume') || '85';
-    audio.volume = savedVolume / 100;
+    syncDeckAudioSettings(parseFloat(savedVolume) / 100, null, null);
     if (volumeSlider) {
       volumeSlider.value = savedVolume;
       volumeVal.innerText = `${savedVolume}%`;
@@ -517,14 +604,36 @@ document.addEventListener('DOMContentLoaded', () => {
     handleResize();
     window.addEventListener('resize', handleResize);
 
-    // 10. Preload secondary views/modals, icons & warm active Surah metadata cleanly after window load
+    // 10. Network-aware idle preload: never compete with slow networks or initial audio buffering
+    let idlePreloadRetries = 0;
+    const runIdleBackgroundWarmup = () => {
+      const net = getNetworkProfile();
+      if (net.isUltraSlow || document.hidden) return;
+      const activeAudioEl = typeof getPlaybackAudio === 'function' ? getPlaybackAudio() : audio;
+      // If user clicked Play immediately, let audio get 100% bandwidth first before secondary bundles
+      if (isPlaying && activeAudioEl && activeAudioEl.readyState < 3 && idlePreloadRetries < 5) {
+        idlePreloadRetries++;
+        setTimeout(runIdleBackgroundWarmup, 900);
+        return;
+      }
+      ensureSecondaryLoaded();
+      ensureSecondaryIconsLoaded();
+      ensureQuranFontsLoaded();
+      if (!net.isSlow && audio && audio.preload === 'none') {
+        audio.preload = 'metadata';
+      }
+    };
     window.addEventListener('load', () => {
+      const net = getNetworkProfile();
+      if (net.isUltraSlow) return; // Ultra-low-data mode loads secondary views strictly on demand
+      const delayMs = net.isSlow ? 1600 : 520;
       setTimeout(() => {
-        ensureSecondaryLoaded();
-        if (audio && audio.preload === 'none') {
-          audio.preload = 'metadata';
+        if (typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(() => runIdleBackgroundWarmup(), { timeout: 1400 });
+        } else {
+          runIdleBackgroundWarmup();
         }
-      }, 280);
+      }, delayMs);
     });
   }
 
@@ -726,6 +835,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // --- Shared Mini-Player Unification (Main + Hadr) ---
   function getActiveHadrAudio() {
+    if (hadrSpatialDeckActive) {
+      const spHadr = document.getElementById('hadr-spatial-deck');
+      if (spHadr) return spHadr;
+    }
     return document.getElementById('hadr-audio');
   }
 
@@ -774,8 +887,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const hadrHasActivity = activeMiniEngine === 'hadr' && hadrAudioEl && (
       !hadrAudioEl.paused || (hadrAudioEl.currentTime > 0 && !!hadrAudioEl.getAttribute('src'))
     );
+    const activeMain = getPlaybackAudio();
     const mainHasActivity = activeMiniEngine === 'main' && (
-      isPlaying || (audio.currentTime > 0 && !audio.paused) || isRadioMode
+      isPlaying || (activeMain && activeMain.currentTime > 0 && !activeMain.paused) || isRadioMode
     );
     // Never cover full-screen player or Hadr's own bottom player dock
     const shouldShow = (mainHasActivity || hadrHasActivity) && targetView !== 'player' && targetView !== 'hadr';
@@ -1000,9 +1114,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function probeBestAudioMirror(urls) {
+    const isSlow = getNetworkProfile().isSlow;
+    const timeoutMs = isSlow ? 5200 : 3500;
     const probes = urls.map(async (url, idx) => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const res = await fetch(url, { method: 'HEAD', mode: 'cors', signal: controller.signal });
         clearTimeout(timer);
@@ -1110,7 +1226,8 @@ document.addEventListener('DOMContentLoaded', () => {
       };
 
       let blob = null;
-      if (best.acceptRanges && best.size > 262144 && best.size <= 125829120) {
+      const useParallelRanges = !getNetworkProfile().isSlow && best.acceptRanges && best.size > 262144 && best.size <= 125829120;
+      if (useParallelRanges) {
         try {
           blob = await fetchParallelRangesBlob(best.url, best.size, onProgress);
         } catch (rangeErr) {
@@ -1319,7 +1436,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!videoStudioLoadPromise) {
       videoStudioLoadPromise = new Promise((resolve, reject) => {
         const script = document.createElement('script');
-        script.src = 'js/video-studio.min.js?v=4.1';
+        script.src = 'js/video-studio.min.js?v=4.2';
         script.onload = resolve;
         script.onerror = reject;
         document.body.appendChild(script);
@@ -1402,23 +1519,77 @@ document.addEventListener('DOMContentLoaded', () => {
       clearTimeout(audioStallTimer);
       audioStallTimer = null;
     }
+    watchdogExtendedCount = 0;
   }
 
-  function startAudioStallWatchdog(loadToken) {
-    clearAudioStallWatchdog();
-    const curSrc = audio.currentSrc || audio.src || '';
+  function startAudioStallWatchdog(loadToken, isExtension = false) {
+    if (audioStallTimer) {
+      clearTimeout(audioStallTimer);
+      audioStallTimer = null;
+    }
+    const targetAudio = typeof getPlaybackAudio === 'function' ? getPlaybackAudio() : audio;
+    if (!targetAudio) return;
+    if (!isExtension) {
+      watchdogStartBufferedEnd = getMaxBufferedEnd(targetAudio);
+      watchdogExtendedCount = 0;
+    }
+    const net = getNetworkProfile();
+    const curSrc = targetAudio.currentSrc || targetAudio.src || '';
     const isArchive = curSrc.includes('archive.org');
-    const timeoutMs = (audio.currentTime || 0) < 0.5 ? (isArchive ? 12000 : 6500) : 10000;
+    const isInitialStart = (targetAudio.currentTime || 0) < 0.5;
+    let timeoutMs;
+    if (isExtension) {
+      timeoutMs = 8000;
+    } else if (isInitialStart) {
+      timeoutMs = isArchive ? 18000 : (net.isSlow ? 14000 : 11500);
+    } else {
+      timeoutMs = net.isSlow ? 12000 : 9500;
+    }
+
     audioStallTimer = setTimeout(() => {
-      if (loadToken !== currentAudioLoadToken || !isPlaying || audio.paused) return;
-      if (audio.readyState < 3) {
-        tryNextAudioCandidate('timeout');
+      if (loadToken !== currentAudioLoadToken || !isPlaying || targetAudio.paused) return;
+      if (targetAudio.readyState >= 3) {
+        clearAudioStallWatchdog();
+        return;
       }
+      const curBufferedEnd = getMaxBufferedEnd(targetAudio);
+      const bufferedAhead = getBufferedAheadSeconds(targetAudio);
+      const recentNetworkBytes = (Date.now() - (targetAudio._lastProgressAt || 0)) < 11000;
+      const hasProgress = recentNetworkBytes || (curBufferedEnd > watchdogStartBufferedEnd + 0.15) || (bufferedAhead >= 0.5);
+      // Also grant initial handshake grace when socket is actively connecting/loading (networkState === 2)
+      const isActivelyHandshaking = targetAudio.networkState === 2 && watchdogExtendedCount < 2;
+      const maxExtensions = (net.isSlow || recentNetworkBytes) ? 3 : 2;
+      if ((hasProgress || isActivelyHandshaking) && watchdogExtendedCount < maxExtensions) {
+        watchdogStartBufferedEnd = curBufferedEnd;
+        watchdogExtendedCount++;
+        if (slowBufferNoticeToken !== loadToken) {
+          slowBufferNoticeToken = loadToken;
+          showToast('الإنترنت بطيء — جاري جلب التلاوة بدون انقطاع...', 'info');
+        }
+        startAudioStallWatchdog(loadToken, true);
+        return;
+      }
+      tryNextAudioCandidate('timeout');
     }, timeoutMs);
+  }
+
+  function assignSourceToActiveDeck(url, playbackRate = 1.0) {
+    const useSpatial = Boolean(spatialEnabled && spatialAudioDeck && isCorsAudioUrlKnownSafe(url) && spatialGraphReady);
+    spatialDeckActive = useSpatial;
+    const target = getPlaybackAudio();
+    clearInactiveDeck(target);
+    target._lastProgressAt = 0;
+    prepareElementCorsForSpatial(target, url);
+    target.src = url;
+    const savedVol = volumeSlider ? (parseFloat(volumeSlider.value) / 100) : (audio ? audio.volume : 0.85);
+    const savedMuted = audio ? Boolean(audio.muted) : false;
+    syncDeckAudioSettings(savedVol, savedMuted, playbackRate);
+    return target;
   }
 
   function tryNextAudioCandidate(reason = 'error') {
     clearAudioStallWatchdog();
+    const activeAudio = getPlaybackAudio();
     if (isRadioMode && activeRadioStation) {
       const radioUrls = [
         activeRadioStation.url,
@@ -1429,9 +1600,7 @@ document.addEventListener('DOMContentLoaded', () => {
       radioCandidateIndex++;
       if (radioCandidateIndex < radioUrls.length) {
         currentAudioLoadToken++;
-        prepareElementCorsForSpatial(audio, radioUrls[radioCandidateIndex]);
-        audio.src = radioUrls[radioCandidateIndex];
-        audio.playbackRate = 1.0;
+        assignSourceToActiveDeck(radioUrls[radioCandidateIndex], 1.0);
         if (isPlaying) {
           playAudio();
         }
@@ -1446,12 +1615,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (currentSurahCandidateIndex < currentSurahCandidates.length) {
       const nextCand = currentSurahCandidates[currentSurahCandidateIndex];
       currentAudioLoadToken++;
-      if (audio.currentTime > 2 && isFinite(audio.currentTime)) {
-        pendingResumeTime = audio.currentTime;
+      if (activeAudio && activeAudio.currentTime > 2 && isFinite(activeAudio.currentTime)) {
+        pendingResumeTime = activeAudio.currentTime;
       }
-      prepareElementCorsForSpatial(audio, nextCand.url);
-      audio.src = nextCand.url;
-      audio.playbackRate = parseFloat(speedSelect ? speedSelect.value : 1.0);
+      const nextRate = parseFloat(speedSelect ? speedSelect.value : 1.0);
+      assignSourceToActiveDeck(nextCand.url, nextRate);
 
       if (nextCand.isReciterFallback) {
         const fbReciter = nextCand.reciter;
@@ -1481,9 +1649,10 @@ document.addEventListener('DOMContentLoaded', () => {
     activeRadioStation = null;
     radioCandidateIndex = 0;
     pendingResumeTime = 0;
+    spatialSuspendedOnLockFallback = false;
     clearAudioStallWatchdog();
     revokeActiveOfflineObjectUrl();
-    if (playerRadioLabel) playerRadioLabel.innerText = 'إذاعة مباشرة';
+    if (playerRadioLabel) playerRadioLabel.innerHTML = 'إذاعة<span class="hidden xl:inline"> مباشرة</span>';
     resetAbLoop(false);
 
     const reciter = RECITERS.find(r => r.id === currentReciterId) || RECITERS[0];
@@ -1493,33 +1662,29 @@ document.addEventListener('DOMContentLoaded', () => {
     currentSurahCandidateIndex = 0;
     currentAudioLoadToken++;
     const loadToken = currentAudioLoadToken;
+    const curRate = parseFloat(speedSelect ? speedSelect.value : 1.0);
 
     const isCachedLocally = offlineAudioIndex.has(getOfflineCacheKey(effReciter.id, surah.id));
     updateDownloadButtonBadge(effReciter.id, surah.id);
 
     if (isCachedLocally) {
-      audio.removeAttribute('src');
+      if (audio) audio.removeAttribute('src');
+      if (spatialAudioDeck) spatialAudioDeck.removeAttribute('src');
       getCachedOfflineAudioBlob(effReciter.id, surah.id).then(offlineBlob => {
         if (loadToken !== currentAudioLoadToken || isRadioMode) return;
         if (offlineBlob) {
           const objUrl = URL.createObjectURL(offlineBlob);
           activeOfflineObjectUrl = objUrl;
-          prepareElementCorsForSpatial(audio, objUrl);
-          audio.src = objUrl;
-          audio.playbackRate = parseFloat(speedSelect ? speedSelect.value : 1.0);
+          assignSourceToActiveDeck(objUrl, curRate);
           if (shouldPlay) playAudio();
         } else {
           offlineAudioIndex.delete(getOfflineCacheKey(effReciter.id, surah.id));
-          prepareElementCorsForSpatial(audio, audioInfo.url);
-          audio.src = audioInfo.url;
-          audio.playbackRate = parseFloat(speedSelect ? speedSelect.value : 1.0);
-          if (shouldPlay) playAudio(); else pauseAudio();
+          assignSourceToActiveDeck(audioInfo.url, curRate);
+          if (shouldPlay) playAudio(); else pauseAudio(false);
         }
       });
     } else {
-      prepareElementCorsForSpatial(audio, audioInfo.url);
-      audio.src = audioInfo.url;
-      audio.playbackRate = parseFloat(speedSelect ? speedSelect.value : 1.0);
+      assignSourceToActiveDeck(audioInfo.url, curRate);
     }
 
     // Reset seek sliders and timers
@@ -1644,15 +1809,18 @@ document.addEventListener('DOMContentLoaded', () => {
       ['nexttrack', () => nextSurah()],
       ['seekbackward', (details) => {
         const skip = details.seekOffset || 15;
-        audio.currentTime = Math.max(0, audio.currentTime - skip);
+        const a = getPlaybackAudio();
+        if (a) a.currentTime = Math.max(0, a.currentTime - skip);
       }],
       ['seekforward', (details) => {
         const skip = details.seekOffset || 15;
-        audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + skip);
+        const a = getPlaybackAudio();
+        if (a) a.currentTime = Math.min(a.duration || 0, a.currentTime + skip);
       }],
       ['seekto', (details) => {
         if (details.seekTime !== undefined && details.seekTime !== null) {
-          audio.currentTime = details.seekTime;
+          const a = getPlaybackAudio();
+          if (a) a.currentTime = details.seekTime;
         }
       }]
     ];
@@ -1673,31 +1841,42 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function playAudio() {
     activeMiniEngine = 'main';
+    userInitiatedPause = false;
     // Pause single ayah audio or Hadr audio if playing
     if (ayahSingleAudio && !ayahSingleAudio.paused) {
       ayahSingleAudio.pause();
     }
-    const hadrAudioEl = document.getElementById('hadr-audio');
-    if (hadrAudioEl && !hadrAudioEl.paused) {
-      hadrAudioEl.pause();
-    }
-    if (!audio.getAttribute('src')) {
+    ['hadr-audio', 'hadr-spatial-deck'].forEach(hid => {
+      const hel = document.getElementById(hid);
+      if (hel && !hel.paused) hel.pause();
+    });
+
+    const activeAudio = getPlaybackAudio();
+    if (!activeAudio || !activeAudio.getAttribute('src')) {
       loadSurah(SURAHS[currentIndex], true);
       return;
     }
 
-    if (spatialGraphReady && audioCtx && audioCtx.state === 'suspended') {
+    const idleAudio = activeAudio === audio ? spatialAudioDeck : audio;
+    if (idleAudio && !idleAudio.paused) {
+      try { idleAudio.pause(); } catch (e) {}
+    }
+
+    if ((spatialDeckActive || spatialGraphReady) && audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
       audioCtx.resume().catch(() => {});
     }
+    if (!spatialDeckActive) unlockCleanMainAudioForGesture();
+
     isPlaying = true;
+    activeAudio.preload = 'auto';
     const token = currentAudioLoadToken;
-    if (audio.readyState < 3) {
+    if (activeAudio.readyState < 3) {
       playIcon.className = 'fa-solid fa-spinner animate-spin text-lg sm:text-xl text-slate-900';
       if (miniPlayIcon) miniPlayIcon.className = 'fa-solid fa-spinner animate-spin text-sm text-slate-900';
       startAudioStallWatchdog(token);
     }
 
-    const playPromise = audio.play();
+    const playPromise = activeAudio.play();
     
     if (playPromise !== undefined) {
       playPromise.then(() => {
@@ -1735,7 +1914,7 @@ document.addEventListener('DOMContentLoaded', () => {
         clearAudioStallWatchdog();
         if (err && err.name === 'NotAllowedError') {
           isPlaying = false;
-          pauseAudio();
+          pauseAudio(false);
           showToast('انقر على زر التشغيل مرة أخرى لبدء الصوت', 'info');
           return;
         }
@@ -1744,10 +1923,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function pauseAudio() {
+  function pauseAudio(isUserAction = true) {
+    if (isUserAction) userInitiatedPause = true;
     clearAudioStallWatchdog();
+    if (lockScreenResumeCheckTimer) {
+      clearTimeout(lockScreenResumeCheckTimer);
+      lockScreenResumeCheckTimer = null;
+    }
     isPlaying = false;
-    audio.pause();
+    if (audio) try { audio.pause(); } catch (e) {}
+    if (spatialAudioDeck) try { spatialAudioDeck.pause(); } catch (e) {}
     
     // Main Button
     playIcon.className = 'fa-solid fa-play text-lg sm:text-xl mr-0.5 text-slate-900';
@@ -2418,14 +2603,16 @@ document.addEventListener('DOMContentLoaded', () => {
     // 4. Skip 15 Seconds Forward & Backward
     if (btnSkipBack15) {
       btnSkipBack15.addEventListener('click', () => {
-        audio.currentTime = Math.max(0, audio.currentTime - 15);
+        const a = getPlaybackAudio();
+        if (a) a.currentTime = Math.max(0, a.currentTime - 15);
         showToast('تأخير 15 ثانية', 'info');
       });
     }
 
     if (btnSkipForward15) {
       btnSkipForward15.addEventListener('click', () => {
-        audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + 15);
+        const a = getPlaybackAudio();
+        if (a) a.currentTime = Math.min(a.duration || 0, a.currentTime + 15);
         showToast('تقديم 15 ثانية', 'info');
       });
     }
@@ -2458,161 +2645,224 @@ document.addEventListener('DOMContentLoaded', () => {
       updatePlaybackControlsUI();
     });
 
-    // 7. Audio Event Handlers
-    audio.addEventListener('loadedmetadata', () => {
-      if (isRadioMode) {
-        seekSlider.disabled = true;
-        totalDurationLabel.innerText = 'بث مباشر';
-        return;
-      }
-      const dur = Math.floor(audio.duration);
-      seekSlider.max = dur;
-      seekSlider.disabled = false;
-      totalDurationLabel.innerText = formatTime(audio.duration);
-
-      if (miniSeekSlider) {
-        miniSeekSlider.max = dur;
-        miniSeekSlider.disabled = false;
-        miniTotalDuration.innerText = formatTime(audio.duration);
-      }
-
-      if (pendingResumeTime > 2 && isFinite(audio.duration) && pendingResumeTime < audio.duration - 2) {
-        const resumeTo = pendingResumeTime;
-        pendingResumeTime = 0;
-        try { audio.currentTime = resumeTo; } catch (e) {}
-      }
-
-      if (isMemorizationMode && currentView === 'mushaf') {
-        updateLiveMushafAyahHover();
-      }
-    });
-
+    // 7. Audio Event Handlers (Bound identically to Pure #main-audio & Isolated #spatial-audio-deck)
     let lastRecordedSec = -1;
-    audio.addEventListener('timeupdate', () => {
-      const cur = Math.floor(audio.currentTime);
-
-      // V2: Track listening analytics every 5 seconds
-      if (isPlaying && cur !== lastRecordedSec && cur % 5 === 0) {
-        lastRecordedSec = cur;
-        listeningSeconds += 5;
-        localStorage.setItem('quran_listening_seconds', listeningSeconds);
-      }
-
-      // V2: A-B Memorization Loop Check
-      if (abLoopState === 'AB' && abLoopB > abLoopA && audio.currentTime >= abLoopB) {
-        audio.currentTime = abLoopA;
-        return;
-      }
-
-      if (isRadioMode) {
-        currentTimeLabel.innerText = formatTime(cur);
-        totalDurationLabel.innerText = 'بث مباشر';
-        if (miniTimeDisplay) miniTimeDisplay.innerText = 'بث إذاعي مباشر 24/7';
-        return;
-      }
-
-      const formatted = formatTime(cur);
-      const dur = audio.duration || 1;
-      const progressPercent = Math.min(100, Math.max(0, (audio.currentTime / dur) * 100));
-
-      if (!seekSlider.classList.contains('user-dragging')) {
-        seekSlider.value = cur;
-        currentTimeLabel.innerText = formatted;
-      }
-
-      if (activeMiniEngine === 'main') {
-        if (miniSeekSlider && !miniSeekSlider.classList.contains('user-dragging')) {
-          miniSeekSlider.value = cur;
-          miniCurrentTime.innerText = formatted;
-          miniTimeDisplay.innerText = `${formatted} / ${formatTime(audio.duration)}`;
-        }
-        if (miniProgressFill) {
-          miniProgressFill.style.width = `${progressPercent}%`;
-        }
-      }
-
-      // V2+: Live Reciter Ayah Hover in Mushaf when Memorization Mode is active
-      if (isMemorizationMode && currentView === 'mushaf') {
-        updateLiveMushafAyahHover();
-      }
-
-      // Sync Lock Screen position scrubber
-      if ('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession) {
-        if (audio.duration && !isNaN(audio.duration) && isFinite(audio.duration) && audio.duration > 0) {
-          try {
-            navigator.mediaSession.setPositionState({
-              duration: audio.duration,
-              playbackRate: audio.playbackRate,
-              position: Math.min(audio.currentTime, audio.duration)
-            });
-          } catch (e) {}
-        }
-      }
-    });
-
-    const onBufferWait = () => {
-      if (!isPlaying) return;
-      playIcon.className = 'fa-solid fa-spinner animate-spin text-lg sm:text-xl text-slate-900';
-      if (miniPlayIcon) miniPlayIcon.className = 'fa-solid fa-spinner animate-spin text-sm text-slate-900';
-      startAudioStallWatchdog(currentAudioLoadToken);
-    };
-    audio.addEventListener('waiting', onBufferWait);
-    audio.addEventListener('stalled', onBufferWait);
-
-    audio.addEventListener('canplay', () => {
-      clearAudioStallWatchdog();
-      if (pendingResumeTime > 2 && isFinite(audio.duration) && pendingResumeTime < audio.duration - 2) {
-        const resumeTo = pendingResumeTime;
-        pendingResumeTime = 0;
-        try { audio.currentTime = resumeTo; } catch (e) {}
-      }
-    });
-
     let resumeOnReconnectSec = 0;
+
+    const bindMainDeckListeners = (deckEl) => {
+      if (!deckEl) return;
+
+      deckEl.addEventListener('loadedmetadata', () => {
+        if (deckEl !== getPlaybackAudio()) return;
+        if (isRadioMode) {
+          seekSlider.disabled = true;
+          totalDurationLabel.innerText = 'بث مباشر';
+          return;
+        }
+        const dur = Math.floor(deckEl.duration);
+        seekSlider.max = dur;
+        seekSlider.disabled = false;
+        totalDurationLabel.innerText = formatTime(deckEl.duration);
+
+        if (miniSeekSlider) {
+          miniSeekSlider.max = dur;
+          miniSeekSlider.disabled = false;
+          miniTotalDuration.innerText = formatTime(deckEl.duration);
+        }
+
+        if (pendingResumeTime > 0.5 && isFinite(deckEl.duration) && pendingResumeTime < deckEl.duration - 1.5) {
+          const resumeTo = pendingResumeTime;
+          pendingResumeTime = 0;
+          try { deckEl.currentTime = resumeTo; } catch (e) {}
+        }
+
+        if (isMemorizationMode && currentView === 'mushaf') {
+          updateLiveMushafAyahHover();
+        }
+      });
+
+      deckEl.addEventListener('timeupdate', () => {
+        if (deckEl !== getPlaybackAudio()) return;
+        const cur = Math.floor(deckEl.currentTime);
+
+        // V2: Track listening analytics every 5 seconds
+        if (isPlaying && cur !== lastRecordedSec && cur % 5 === 0) {
+          lastRecordedSec = cur;
+          listeningSeconds += 5;
+          localStorage.setItem('quran_listening_seconds', listeningSeconds);
+        }
+
+        // V2: A-B Memorization Loop Check
+        if (abLoopState === 'AB' && abLoopB > abLoopA && deckEl.currentTime >= abLoopB) {
+          deckEl.currentTime = abLoopA;
+          return;
+        }
+
+        if (isRadioMode) {
+          currentTimeLabel.innerText = formatTime(cur);
+          totalDurationLabel.innerText = 'بث مباشر';
+          if (miniTimeDisplay) miniTimeDisplay.innerText = 'بث إذاعي مباشر 24/7';
+          return;
+        }
+
+        const formatted = formatTime(cur);
+        const dur = deckEl.duration || 1;
+        const progressPercent = Math.min(100, Math.max(0, (deckEl.currentTime / dur) * 100));
+
+        if (!seekSlider.classList.contains('user-dragging')) {
+          seekSlider.value = cur;
+          currentTimeLabel.innerText = formatted;
+        }
+
+        if (activeMiniEngine === 'main') {
+          if (miniSeekSlider && !miniSeekSlider.classList.contains('user-dragging')) {
+            miniSeekSlider.value = cur;
+            miniCurrentTime.innerText = formatted;
+            miniTimeDisplay.innerText = `${formatted} / ${formatTime(deckEl.duration)}`;
+          }
+          if (miniProgressFill) {
+            miniProgressFill.style.width = `${progressPercent}%`;
+          }
+        }
+
+        // V2+: Live Reciter Ayah Hover in Mushaf when Memorization Mode is active
+        if (isMemorizationMode && currentView === 'mushaf') {
+          updateLiveMushafAyahHover();
+        }
+
+        // Sync Lock Screen position scrubber
+        if ('mediaSession' in navigator && 'setPositionState' in navigator.mediaSession) {
+          if (deckEl.duration && !isNaN(deckEl.duration) && isFinite(deckEl.duration) && deckEl.duration > 0) {
+            try {
+              navigator.mediaSession.setPositionState({
+                duration: deckEl.duration,
+                playbackRate: deckEl.playbackRate,
+                position: Math.min(deckEl.currentTime, deckEl.duration)
+              });
+            } catch (e) {}
+          }
+        }
+      });
+
+      deckEl.addEventListener('progress', () => {
+        if (deckEl !== getPlaybackAudio()) return;
+        deckEl._lastProgressAt = Date.now();
+      });
+
+      const onBufferWait = () => {
+        if (deckEl !== getPlaybackAudio() || !isPlaying) return;
+        playIcon.className = 'fa-solid fa-spinner animate-spin text-lg sm:text-xl text-slate-900';
+        if (miniPlayIcon) miniPlayIcon.className = 'fa-solid fa-spinner animate-spin text-sm text-slate-900';
+        startAudioStallWatchdog(currentAudioLoadToken);
+      };
+      deckEl.addEventListener('waiting', onBufferWait);
+      deckEl.addEventListener('stalled', onBufferWait);
+
+      deckEl.addEventListener('canplay', () => {
+        if (deckEl !== getPlaybackAudio()) return;
+        clearAudioStallWatchdog();
+        if (pendingResumeTime > 0.5 && isFinite(deckEl.duration) && pendingResumeTime < deckEl.duration - 1.5) {
+          const resumeTo = pendingResumeTime;
+          pendingResumeTime = 0;
+          try { deckEl.currentTime = resumeTo; } catch (e) {}
+        }
+      });
+
+      deckEl.addEventListener('playing', () => {
+        if (deckEl !== getPlaybackAudio()) return;
+        clearAudioStallWatchdog();
+        resumeOnReconnectSec = 0;
+        playIcon.className = 'fa-solid fa-pause text-lg sm:text-xl text-slate-900';
+        if (miniPlayIcon) miniPlayIcon.className = 'fa-solid fa-pause text-sm text-slate-900';
+        if ('mediaSession' in navigator) {
+          navigator.mediaSession.playbackState = 'playing';
+        }
+      });
+
+      // Detect involuntary OS lock-screen pause on Spatial Deck & rescue playback via Clean Native Main Deck
+      deckEl.addEventListener('pause', () => {
+        if (deckEl === spatialAudioDeck && spatialDeckActive && isPlaying && !userInitiatedPause && document.hidden) {
+          scheduleLockScreenSpatialFallback('deck-paused', 140);
+        }
+      });
+
+      // 8. Resilient Multi-CDN & Reciter Fallback on Audio Error
+      deckEl.addEventListener('error', () => {
+        if (deckEl !== getPlaybackAudio() || !deckEl.getAttribute('src')) return;
+        const savedSec = (deckEl.currentTime > 2 && isFinite(deckEl.currentTime)) ? deckEl.currentTime : 0;
+        const recovered = tryNextAudioCandidate('error');
+        if (!recovered && savedSec > 0) {
+          resumeOnReconnectSec = savedSec;
+        }
+      });
+
+      // 12. Audio Ended Event
+      deckEl.addEventListener('ended', () => {
+        if (deckEl !== getPlaybackAudio()) return;
+        // Record Surah completion for Khatma tracker
+        const completedId = SURAHS[currentIndex].id;
+        if (!listenedSurahs.includes(completedId)) {
+          listenedSurahs.push(completedId);
+          localStorage.setItem('quran_listened_surahs', JSON.stringify(listenedSurahs));
+          updateKhatmaDashboard();
+        }
+
+        // Check if Sleep Timer is set to "end of surah"
+        if (sleepTimerMode === 'end') {
+          setSleepTimer(0);
+          pauseAudio();
+          setNatureAmbience('none');
+          showToast('انتهت السورة وتم إيقاف المشغل تلقائياً حسب مؤقت النوم');
+          return;
+        }
+
+        if (repeatMode === 'repeat-one') {
+          deckEl.currentTime = 0;
+          playAudio();
+        } else if (repeatMode === 'repeat-all') {
+          nextSurah();
+        } else {
+          if (currentIndex < SURAHS.length - 1) {
+            nextSurah();
+          } else {
+            pauseAudio();
+            deckEl.currentTime = 0;
+          }
+        }
+      });
+    };
+
+    bindMainDeckListeners(audio);
+    bindMainDeckListeners(spatialAudioDeck);
+
     window.addEventListener('online', () => {
-      if (resumeOnReconnectSec > 0 && !isPlaying && audio.getAttribute('src')) {
+      const activeEl = getPlaybackAudio();
+      if (resumeOnReconnectSec > 0 && !isPlaying && activeEl && activeEl.getAttribute('src')) {
         pendingResumeTime = resumeOnReconnectSec;
         resumeOnReconnectSec = 0;
         currentSurahCandidateIndex = 0;
         if (currentSurahCandidates.length > 0) {
-          audio.src = currentSurahCandidates[0].url;
+          assignSourceToActiveDeck(currentSurahCandidates[0].url, parseFloat(speedSelect ? speedSelect.value : 1.0));
         }
         playAudio();
         showToast('تم استعادة الاتصال — جاري استكمال التلاوة', 'info');
       }
     });
 
-    audio.addEventListener('playing', () => {
-      clearAudioStallWatchdog();
-      resumeOnReconnectSec = 0;
-      playIcon.className = 'fa-solid fa-pause text-lg sm:text-xl text-slate-900';
-      if (miniPlayIcon) miniPlayIcon.className = 'fa-solid fa-pause text-sm text-slate-900';
-      if ('mediaSession' in navigator) {
-        navigator.mediaSession.playbackState = 'playing';
-      }
-    });
-
-    // 8. Resilient Multi-CDN & Reciter Fallback on Audio Error
-    audio.addEventListener('error', () => {
-      if (!audio.getAttribute('src')) return;
-      const savedSec = (audio.currentTime > 2 && isFinite(audio.currentTime)) ? audio.currentTime : 0;
-      const recovered = tryNextAudioCandidate('error');
-      if (!recovered && savedSec > 0) {
-        resumeOnReconnectSec = savedSec;
-      }
-    });
-
     // 9. Seek Slider Interaction
     const handleSeekInput = (val) => {
+      const a = getPlaybackAudio();
       currentTimeLabel.innerText = formatTime(val);
       if (miniCurrentTime) miniCurrentTime.innerText = formatTime(val);
-      if (miniTimeDisplay) miniTimeDisplay.innerText = `${formatTime(val)} / ${formatTime(audio.duration)}`;
+      if (miniTimeDisplay) miniTimeDisplay.innerText = `${formatTime(val)} / ${formatTime(a ? a.duration : 0)}`;
     };
 
     const handleSeekChange = (val) => {
-      audio.currentTime = val;
+      const a = getPlaybackAudio();
+      if (!a) return;
+      a.currentTime = val;
       if (isPlaying) {
-        audio.play().catch(() => {});
+        a.play().catch(() => {});
       }
     };
 
@@ -2629,80 +2879,49 @@ document.addEventListener('DOMContentLoaded', () => {
     if (miniSeekSlider) {
       miniSeekSlider.addEventListener('input', () => {
         miniSeekSlider.classList.add('user-dragging');
-        const targetAudio = (activeMiniEngine === 'hadr' && getActiveHadrAudio()) ? getActiveHadrAudio() : audio;
+        const targetAudio = (activeMiniEngine === 'hadr' && getActiveHadrAudio()) ? getActiveHadrAudio() : getPlaybackAudio();
         const val = miniSeekSlider.value;
         if (miniCurrentTime) miniCurrentTime.innerText = formatTime(val);
-        if (miniTimeDisplay) miniTimeDisplay.innerText = `${formatTime(val)} / ${formatTime(targetAudio.duration)}`;
+        if (miniTimeDisplay) miniTimeDisplay.innerText = `${formatTime(val)} / ${formatTime(targetAudio ? targetAudio.duration : 0)}`;
       });
 
       miniSeekSlider.addEventListener('change', () => {
         miniSeekSlider.classList.remove('user-dragging');
-        const targetAudio = (activeMiniEngine === 'hadr' && getActiveHadrAudio()) ? getActiveHadrAudio() : audio;
+        const targetAudio = (activeMiniEngine === 'hadr' && getActiveHadrAudio()) ? getActiveHadrAudio() : getPlaybackAudio();
+        if (!targetAudio) return;
         targetAudio.currentTime = miniSeekSlider.value;
         if (activeMiniEngine === 'main' && isPlaying) {
-          audio.play().catch(() => {});
+          targetAudio.play().catch(() => {});
         }
       });
     }
 
     // 10. Speed Control
     speedSelect.addEventListener('change', () => {
-      audio.playbackRate = parseFloat(speedSelect.value);
+      const nextRate = parseFloat(speedSelect.value);
+      syncDeckAudioSettings(null, null, nextRate);
       showToast(`تغيير سرعة القراءة إلى ${speedSelect.value}x`);
     });
 
     // 11. Volume & Mute
     volumeSlider.addEventListener('input', () => {
       const vol = volumeSlider.value;
-      audio.volume = vol / 100;
+      syncDeckAudioSettings(vol / 100, null, null);
       volumeVal.innerText = `${vol}%`;
       localStorage.setItem('quran_volume', vol);
       updateVolumeIcon(vol);
     });
 
     btnMute.addEventListener('click', () => {
-      if (audio.muted) {
-        audio.muted = false;
+      const curMuted = Boolean((getPlaybackAudio() || audio).muted);
+      if (curMuted) {
+        syncDeckAudioSettings(null, false, null);
         updateVolumeIcon(volumeSlider.value);
         showToast('إلغاء كتم الصوت');
       } else {
-        audio.muted = true;
+        syncDeckAudioSettings(null, true, null);
         volumeIcon.className = 'fa-solid fa-volume-xmark';
         showToast('تم كتم الصوت');
-      }
-    });
-
-    // 12. Audio Ended Event
-    audio.addEventListener('ended', () => {
-      // Record Surah completion for Khatma tracker
-      const completedId = SURAHS[currentIndex].id;
-      if (!listenedSurahs.includes(completedId)) {
-        listenedSurahs.push(completedId);
-        localStorage.setItem('quran_listened_surahs', JSON.stringify(listenedSurahs));
-        updateKhatmaDashboard();
-      }
-
-      // Check if Sleep Timer is set to "end of surah"
-      if (sleepTimerMode === 'end') {
-        setSleepTimer(0);
-        pauseAudio();
-        setNatureAmbience('none');
-        showToast('انتهت السورة وتم إيقاف المشغل تلقائياً حسب مؤقت النوم');
-        return;
-      }
-
-      if (repeatMode === 'repeat-one') {
-        audio.currentTime = 0;
-        playAudio();
-      } else if (repeatMode === 'repeat-all') {
-        nextSurah();
-      } else {
-        if (currentIndex < SURAHS.length - 1) {
-          nextSurah();
-        } else {
-          pauseAudio();
-          audio.currentTime = 0;
-        }
       }
     });
 
@@ -2793,17 +3012,13 @@ document.addEventListener('DOMContentLoaded', () => {
       
       updateHeaderSubtitle();
       
-      // Preserve current position safely
-      const currentPos = audio.currentTime;
+      // Preserve current position safely across whichever deck is active
+      const prevEl = getPlaybackAudio();
+      const currentPos = (prevEl && isFinite(prevEl.currentTime)) ? prevEl.currentTime : 0;
       loadSurah(SURAHS[currentIndex], isPlaying);
-      
-      const onMetadataLoaded = () => {
-        if (currentPos && currentPos < audio.duration) {
-          audio.currentTime = currentPos;
-        }
-        audio.removeEventListener('loadedmetadata', onMetadataLoaded);
-      };
-      audio.addEventListener('loadedmetadata', onMetadataLoaded);
+      if (currentPos > 1.5) {
+        pendingResumeTime = currentPos;
+      }
       
       renderPlaylist();
 
@@ -2868,7 +3083,29 @@ document.addEventListener('DOMContentLoaded', () => {
         case 'KeyF':
           toggleFavorite(SURAHS[currentIndex].id);
           break;
+        case 'Slash':
+          e.preventDefault();
+          if (window.innerWidth < 1024 && currentView !== 'playlist') {
+            switchView('playlist');
+          }
+          if (searchInput) {
+            setTimeout(() => { try { searchInput.focus(); searchInput.select(); } catch (err) {} }, 40);
+          }
+          break;
         case 'Escape':
+          if (tabletImmersionActive) {
+            exitTabletImmersionWithTransition(true);
+            break;
+          }
+          [
+            'services-dropdown', 'reciter-modal', 'bg-scene-modal', 'spatial-audio-modal',
+            'sleep-ambience-modal', 'radio-modal', 'ayah-studio-modal',
+            'memorial-creator-modal', 'memorial-image-modal',
+            'player-tools-modal', 'mushaf-options-modal', 'memorial-options-modal'
+          ].forEach(mid => {
+            const el = document.getElementById(mid);
+            if (el) el.classList.add('hidden');
+          });
           if (playerToolsModal) playerToolsModal.classList.add('hidden');
           if (mushafOptionsModal) mushafOptionsModal.classList.add('hidden');
           if (memorialOptionsModal) memorialOptionsModal.classList.add('hidden');
@@ -2895,6 +3132,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // V4.1 Instant Core Controls (Work immediately at first paint without waiting for secondary DOM)
     initSpatialAudioQuickControls();
     initTabletImmersionController();
+    initLockScreenAudioResilience();
   }
 
   function attachSecondaryListeners() {
@@ -2938,7 +3176,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (mushafBasmala) {
       mushafBasmala.addEventListener('click', () => {
         if (isMemorizationMode) {
-          audio.currentTime = 0;
+          const a = getPlaybackAudio();
+          if (a) a.currentTime = 0;
           if (!isPlaying) playAudio();
           updateLiveMushafAyahHover(true);
           showToast('تلاوة الاستفتاح: بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ');
@@ -3695,8 +3934,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // Audio reciters spend ~5.5 - 7.0 seconds reciting the Basmala before Ayah 1.
     let basmalaRatio = 0;
     if (hasIntroBasmala) {
-      const dur = audio && audio.duration && !isNaN(audio.duration) && isFinite(audio.duration) && audio.duration > 0
-        ? audio.duration
+      const a = getPlaybackAudio();
+      const dur = a && a.duration && !isNaN(a.duration) && isFinite(a.duration) && a.duration > 0
+        ? a.duration
         : null;
       if (dur) {
         basmalaRatio = Math.min(0.26, 6.2 / dur);
@@ -3825,9 +4065,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!ratios || ratios.length === 0) return;
 
     let targetAyahNum = ratios[0].ayahNum;
-    const dur = audio.duration;
+    const a = getPlaybackAudio();
+    const dur = a ? a.duration : NaN;
     if (dur && !isNaN(dur) && isFinite(dur) && dur > 0) {
-      const progressRatio = Math.min(1, Math.max(0, audio.currentTime / dur));
+      const progressRatio = Math.min(1, Math.max(0, a.currentTime / dur));
       const matched = ratios.find(r => progressRatio >= r.startRatio && progressRatio <= r.endRatio) || ratios[ratios.length - 1];
       if (matched) {
         targetAyahNum = matched.ayahNum;
@@ -3848,7 +4089,8 @@ document.addEventListener('DOMContentLoaded', () => {
             if (memorizeRepeatTarget !== 99) {
               currentAyahRepeatCount++;
             }
-            audio.currentTime = Math.max(0, prevRatioObj.startRatio * dur + 0.05);
+            const targetEl = getPlaybackAudio();
+            if (targetEl) targetEl.currentTime = Math.max(0, prevRatioObj.startRatio * dur + 0.05);
             targetAyahNum = activeHoverAyahNum;
           }
         } else {
@@ -3918,8 +4160,9 @@ document.addEventListener('DOMContentLoaded', () => {
     currentAyahRepeatCount = 1;
 
     const applySeek = () => {
-      if (targetRatioObj && audio.duration && !isNaN(audio.duration) && isFinite(audio.duration)) {
-        audio.currentTime = Math.max(0, targetRatioObj.startRatio * audio.duration + 0.05);
+      const a = getPlaybackAudio();
+      if (targetRatioObj && a && a.duration && !isNaN(a.duration) && isFinite(a.duration)) {
+        a.currentTime = Math.max(0, targetRatioObj.startRatio * a.duration + 0.05);
       }
       if (!isPlaying) {
         playAudio();
@@ -3927,14 +4170,15 @@ document.addEventListener('DOMContentLoaded', () => {
       updateLiveMushafAyahHover(true);
     };
 
-    if (audio.readyState >= 1 && audio.duration) {
+    const activeEl = getPlaybackAudio();
+    if (activeEl && activeEl.readyState >= 1 && activeEl.duration) {
       applySeek();
-    } else {
+    } else if (activeEl) {
       const onMeta = () => {
-        audio.removeEventListener('loadedmetadata', onMeta);
+        activeEl.removeEventListener('loadedmetadata', onMeta);
         applySeek();
       };
-      audio.addEventListener('loadedmetadata', onMeta);
+      activeEl.addEventListener('loadedmetadata', onMeta);
       if (!isPlaying) playAudio();
       updateLiveMushafAyahHover(true);
     }
@@ -4189,21 +4433,23 @@ document.addEventListener('DOMContentLoaded', () => {
       showToast('تكرار الحفظ (أ-ب) متاح أثناء تشغيل السور فقط', 'info');
       return;
     }
+    const a = getPlaybackAudio();
+    if (!a) return;
     if (abLoopState === 'off') {
-      abLoopA = audio.currentTime;
+      abLoopA = a.currentTime;
       abLoopState = 'A';
       if (abLoopLabel) abLoopLabel.innerText = `أ: ${formatTime(abLoopA)} (حدد ب)`;
       btnAbLoop.classList.add('border-amber-400', 'text-amber-400');
       showToast(`تم تحديد بداية المقطع (أ) عند ${formatTime(abLoopA)} — انقر مرة أخرى لتحديد النهاية (ب)`);
     } else if (abLoopState === 'A') {
-      if (audio.currentTime <= abLoopA + 1) {
+      if (a.currentTime <= abLoopA + 1) {
         showToast('يرجى الانتظار ثوانٍ بعد النقطة (أ) لتحديد نهاية المقطع (ب)', 'info');
         return;
       }
-      abLoopB = audio.currentTime;
+      abLoopB = a.currentTime;
       abLoopState = 'AB';
       if (abLoopLabel) abLoopLabel.innerText = `تكرار (${formatTime(abLoopA)}-${formatTime(abLoopB)})`;
-      audio.currentTime = abLoopA;
+      a.currentTime = abLoopA;
       showToast(`تم تفعيل تكرار المقطع للحفظ من ${formatTime(abLoopA)} إلى ${formatTime(abLoopB)}`);
     } else {
       resetAbLoop(true);
@@ -4233,7 +4479,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (sleepTimerBadge) sleepTimerBadge.innerText = 'مؤقت / سكينة';
       if (statusEl) statusEl.innerText = 'غير مفعل';
       const savedVol = parseInt(localStorage.getItem('quran_volume') || '85') / 100;
-      audio.volume = savedVol;
+      syncDeckAudioSettings(savedVol, null, null);
       showToast('تم إيقاف مؤقت النوم');
       return;
     }
@@ -4248,7 +4494,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     sleepTimerMode = mode;
     sleepRemainingSec = mode * 60;
-    const savedUserVol = audio.volume || 0.85;
+    const activeA = getPlaybackAudio();
+    const savedUserVol = (activeA && activeA.volume) || 0.85;
 
     const updateTimerLabels = () => {
       const m = Math.floor(sleepRemainingSec / 60);
@@ -4263,7 +4510,7 @@ document.addEventListener('DOMContentLoaded', () => {
       sleepRemainingSec--;
       if (sleepRemainingSec <= 10 && sleepRemainingSec > 0) {
         // Gentle 10-second audio fade-out
-        audio.volume = Math.max(0.02, (sleepRemainingSec / 10) * savedUserVol);
+        syncDeckAudioSettings(Math.max(0.02, (sleepRemainingSec / 10) * savedUserVol), null, null);
       }
       if (sleepRemainingSec <= 0) {
         clearInterval(sleepIntervalId);
@@ -4271,7 +4518,7 @@ document.addEventListener('DOMContentLoaded', () => {
         sleepTimerMode = null;
         pauseAudio();
         setNatureAmbience('none');
-        audio.volume = savedUserVol;
+        syncDeckAudioSettings(savedUserVol, null, null);
         if (sleepTimerBadge) sleepTimerBadge.innerText = 'مؤقت / سكينة';
         if (statusEl) statusEl.innerText = 'انتهى المؤقت';
         showToast('تصبحون على خير وطمأنينة — تم إيقاف المشغل تلقائياً');
@@ -4295,15 +4542,9 @@ document.addEventListener('DOMContentLoaded', () => {
     extraIconsRequested = true;
     const link = document.createElement('link');
     link.rel = 'stylesheet';
-    link.href = 'css/icons-extra.min.css?v=4.1';
+    link.href = 'css/icons-extra.min.css?v=4.2';
     document.head.appendChild(link);
   }
-  window.addEventListener('load', () => {
-    setTimeout(() => {
-      ensureSecondaryIconsLoaded();
-      ensureQuranFontsLoaded();
-    }, 450);
-  });
 
   // --- Zero-Bandwidth Procedural Web Audio API Nature Ambience Generator ---
   function stopAmbienceNodes() {
@@ -4448,7 +4689,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const hadrAudioEl = getActiveHadrAudio();
     const activePlaying = activeMiniEngine === 'hadr'
       ? Boolean(hadrAudioEl && !hadrAudioEl.paused)
-      : Boolean(isPlaying || (audio && !audio.paused));
+      : Boolean(isPlaying || (getPlaybackAudio() && !getPlaybackAudio().paused));
     iconEl.className = activePlaying ? 'fa-solid fa-pause' : 'fa-solid fa-play';
     labelEl.innerText = activePlaying ? 'إيقاف' : 'تشغيل';
   }
@@ -4522,8 +4763,18 @@ document.addEventListener('DOMContentLoaded', () => {
   function ensureSharedAudioCtx() {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return null;
-    if (!audioCtx) audioCtx = new AudioContextClass();
-    if (audioCtx.state === 'suspended') {
+    if (!audioCtx) {
+      audioCtx = new AudioContextClass();
+      audioCtx.addEventListener('statechange', () => {
+        if ((audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') && (isPlaying || activeMiniEngine === 'hadr') && !userInitiatedPause) {
+          audioCtx.resume().catch(() => {});
+          if (document.hidden && spatialDeckActive && activeMiniEngine === 'main') {
+            scheduleLockScreenSpatialFallback('ctx-statechange', 320);
+          }
+        }
+      });
+    }
+    if (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted') {
       audioCtx.resume().catch(() => {});
     }
     return audioCtx;
@@ -4703,29 +4954,15 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function attachMediaElementToSpatialGraph(el) {
-    if (!el) return false;
+    // Architectural safety lock: primary clean HTML5 decks must NEVER be bound to AudioContext
+    if (!el || el === audio || el.id === 'main-audio' || el.id === 'hadr-audio') return false;
     const curSrc = el.getAttribute('src') || '';
     if (curSrc && !curSrc.startsWith('blob:') && !curSrc.startsWith('data:')) {
       let corsOk = isCorsAudioUrlKnownSafe(curSrc);
       if (!corsOk) corsOk = await probeCorsAudioSupport(curSrc);
       if (!corsOk) return false;
-      if (el.crossOrigin !== 'anonymous') {
-        const wasPlaying = !el.paused;
-        const savedPos = (isFinite(el.currentTime) && el.currentTime > 0.2) ? el.currentTime : 0;
-        const savedRate = el.playbackRate || 1.0;
-        el.crossOrigin = 'anonymous';
-        if (savedPos > 0) {
-          if (el === audio) pendingResumeTime = savedPos;
-          const onMeta = () => {
-            try { el.currentTime = savedPos; } catch (e) {}
-          };
-          el.addEventListener('loadedmetadata', onMeta, { once: true });
-        }
-        el.src = curSrc;
-        el.playbackRate = savedRate;
-        if (wasPlaying) el.play().catch(() => {});
-      }
-    } else if (curSrc && curSrc.startsWith('blob:') && el.crossOrigin !== 'anonymous') {
+    }
+    if (el.crossOrigin !== 'anonymous') {
       el.crossOrigin = 'anonymous';
     }
 
@@ -4740,6 +4977,119 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
     return true;
+  }
+
+  async function handoffMainDeckPlayback(toSpatialDeck, { autoplay = false } = {}) {
+    const fromEl = toSpatialDeck ? audio : spatialAudioDeck;
+    const toEl = toSpatialDeck ? spatialAudioDeck : audio;
+    if (!fromEl || !toEl) return false;
+
+    const curSrc = fromEl.getAttribute('src') || '';
+    const savedPos = (isFinite(fromEl.currentTime) && fromEl.currentTime > 0.25) ? fromEl.currentTime : 0;
+    const savedRate = parseFloat(speedSelect ? speedSelect.value : (fromEl.playbackRate || 1.0)) || 1.0;
+    const savedVol = volumeSlider ? (parseFloat(volumeSlider.value) / 100) : (fromEl.volume ?? 0.85);
+    const savedMuted = Boolean(fromEl.muted);
+    const wasPlaying = autoplay || !fromEl.paused || isPlaying;
+
+    if (toSpatialDeck && curSrc && !isCorsAudioUrlKnownSafe(curSrc)) {
+      const corsOk = await probeCorsAudioSupport(curSrc);
+      if (!corsOk) return false;
+    }
+    if (toSpatialDeck) {
+      const attached = await attachMediaElementToSpatialGraph(spatialAudioDeck);
+      if (!attached) return false;
+    }
+
+    clearAudioStallWatchdog();
+    currentAudioLoadToken++;
+    const token = currentAudioLoadToken;
+
+    try { fromEl.pause(); } catch (e) {}
+    if (curSrc) {
+      try {
+        fromEl.removeAttribute('src');
+        fromEl.load();
+      } catch (e) {}
+    }
+
+    spatialDeckActive = Boolean(toSpatialDeck);
+    applySpatialGains(Boolean(toSpatialDeck));
+    syncDeckAudioSettings(savedVol, savedMuted, savedRate);
+
+    if (!curSrc) {
+      return true;
+    }
+
+    pendingResumeTime = savedPos;
+    prepareElementCorsForSpatial(toEl, curSrc);
+    toEl.src = curSrc;
+    toEl.playbackRate = savedRate;
+
+    if (wasPlaying) {
+      isPlaying = true;
+      userInitiatedPause = false;
+      if (toSpatialDeck && audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
+        audioCtx.resume().catch(() => {});
+      }
+      toEl.play().then(() => {
+        if (token !== currentAudioLoadToken || !isPlaying) return;
+        clearAudioStallWatchdog();
+        playIcon.className = 'fa-solid fa-pause text-lg sm:text-xl text-slate-900';
+        if (miniPlayIcon) miniPlayIcon.className = 'fa-solid fa-pause text-sm text-slate-900';
+        if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+      }).catch(() => {});
+    }
+    return true;
+  }
+
+  function scheduleLockScreenSpatialFallback(reason, delayMs = 380) {
+    if (lockScreenResumeCheckTimer) clearTimeout(lockScreenResumeCheckTimer);
+    lockScreenResumeCheckTimer = setTimeout(() => {
+      lockScreenResumeCheckTimer = null;
+      if (!document.hidden || !isPlaying || userInitiatedPause || !spatialDeckActive) return;
+      const ctxSuspended = !audioCtx || audioCtx.state !== 'running';
+      const deckPaused = !spatialAudioDeck || spatialAudioDeck.paused;
+      if (ctxSuspended || deckPaused) {
+        spatialSuspendedOnLockFallback = true;
+        handoffMainDeckPlayback(false, { autoplay: true });
+      }
+    }, delayMs);
+  }
+
+  function initLockScreenAudioResilience() {
+    if (document._lockAudioResilienceBound) return;
+    document._lockAudioResilienceBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (activeMiniEngine === 'main' && isPlaying && !userInitiatedPause) {
+          if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+          if (spatialDeckActive) {
+            if (audioCtx && audioCtx.state !== 'running') audioCtx.resume().catch(() => {});
+            scheduleLockScreenSpatialFallback('visibility-hidden', 420);
+          }
+        }
+        if (activeMiniEngine === 'hadr' && hadrSpatialDeckActive && typeof secApi.onHadrVisibilityChange === 'function') {
+          secApi.onHadrVisibilityChange(true);
+        }
+      } else {
+        if (lockScreenResumeCheckTimer) {
+          clearTimeout(lockScreenResumeCheckTimer);
+          lockScreenResumeCheckTimer = null;
+        }
+        if (spatialSuspendedOnLockFallback && spatialEnabled && activeMiniEngine === 'main') {
+          spatialSuspendedOnLockFallback = false;
+          handoffMainDeckPlayback(true, { autoplay: isPlaying });
+        } else if (spatialDeckActive && isPlaying && audioCtx && audioCtx.state !== 'running') {
+          audioCtx.resume().catch(() => {});
+          if (spatialAudioDeck && spatialAudioDeck.paused) {
+            spatialAudioDeck.play().catch(() => {});
+          }
+        }
+        if (typeof secApi.onHadrVisibilityChange === 'function') {
+          secApi.onHadrVisibilityChange(false);
+        }
+      }
+    });
   }
 
   function syncSpatialAudioUI() {
@@ -4776,34 +5126,55 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function setSpatialAudioEnabled(enable, { silent = false } = {}) {
+    spatialSuspendedOnLockFallback = false;
+    if (lockScreenResumeCheckTimer) {
+      clearTimeout(lockScreenResumeCheckTimer);
+      lockScreenResumeCheckTimer = null;
+    }
+
     if (!enable) {
       spatialEnabled = false;
       syncSpatialAudioUI();
+      if (spatialDeckActive) {
+        await handoffMainDeckPlayback(false, { autoplay: isPlaying });
+      }
+      if (typeof secApi.syncHadrSpatialDeck === 'function') {
+        await secApi.syncHadrSpatialDeck(false);
+      }
+      hadrSpatialDeckActive = false;
       applySpatialGains(false);
       if (!silent) showToast('تم إيقاف الصوت المحيطي والعودة للصوت المباشر');
       return;
     }
-
-    const hadrEl = getActiveHadrAudio();
-    const targets = [];
-    if (audio && audio.getAttribute('src')) targets.push(audio);
-    if (hadrEl && hadrEl.getAttribute('src')) targets.push(hadrEl);
 
     if (!ensureSpatialGraphReady()) {
       if (!silent) showToast('متصفحك لا يدعم معالجة الصوت المحيطي', 'error');
       return;
     }
 
-    let attachedCount = 0;
-    for (const el of targets) {
-      if (await attachMediaElementToSpatialGraph(el)) attachedCount++;
-    }
-    if (targets.length === 0) {
-      await attachMediaElementToSpatialGraph(audio);
-      attachedCount = 1;
+    unlockCleanMainAudioForGesture();
+
+    let attachedAny = false;
+    if (spatialAudioDeck) {
+      const okMain = await attachMediaElementToSpatialGraph(spatialAudioDeck);
+      if (okMain) {
+        attachedAny = true;
+        const switched = await handoffMainDeckPlayback(true, { autoplay: isPlaying });
+        if (!switched) {
+          spatialEnabled = false;
+          syncSpatialAudioUI();
+          if (!silent) showToast('هذا البث المباشر لا يسمح بالمعالجة المحيطية وسيستمر بالصوت النقي العادي', 'info');
+          return;
+        }
+      }
     }
 
-    if (attachedCount === 0) {
+    if (typeof secApi.syncHadrSpatialDeck === 'function') {
+      const okHadr = await secApi.syncHadrSpatialDeck(true);
+      if (okHadr) attachedAny = true;
+    }
+
+    if (!attachedAny) {
       spatialEnabled = false;
       syncSpatialAudioUI();
       if (!silent) showToast('هذا البث المباشر لا يسمح بالمعالجة المحيطية وسيستمر بالصوت النقي العادي', 'info');
@@ -5208,9 +5579,7 @@ document.addEventListener('DOMContentLoaded', () => {
     resetAbLoop(false);
 
     currentAudioLoadToken++;
-    prepareElementCorsForSpatial(audio, station.url);
-    audio.src = station.url;
-    audio.playbackRate = 1.0;
+    assignSourceToActiveDeck(station.url, 1.0);
 
     if (station.isAudioFile) {
       playerSurahNumber.innerHTML = '<i class="fa-solid fa-leaf text-emerald-400"></i> تسجيل خاص';
@@ -5251,7 +5620,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // --- Spiritual Companion Hub (Khatma, Mood Compass, Azkar, Sebha, Prayer & Qibla) ---
   const __secBridge = {
-    get audio() { return audio; },
+    get audio() { return getPlaybackAudio(); },
     get audioCtx() { return audioCtx; },
     set audioCtx(v) { audioCtx = v; },
     get currentIndex() { return currentIndex; },
@@ -5260,6 +5629,9 @@ document.addEventListener('DOMContentLoaded', () => {
     get currentView() { return currentView; },
     get activeMiniEngine() { return activeMiniEngine; },
     set activeMiniEngine(v) { activeMiniEngine = v; },
+    get hadrSpatialDeckActive() { return hadrSpatialDeckActive; },
+    set hadrSpatialDeckActive(v) { hadrSpatialDeckActive = Boolean(v); },
+    getNetworkProfile, getBufferedAheadSeconds, getMaxBufferedEnd, applySpatialGains, isCorsAudioUrlKnownSafe, probeCorsAudioSupport,
     get listenedSurahs() { return listenedSurahs; },
     get khatmaBookmark() { return khatmaBookmark; },
     set khatmaBookmark(v) { khatmaBookmark = v; },

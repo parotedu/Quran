@@ -1,16 +1,16 @@
 // Service Worker for منصة القرآن الكريم
 // Enables instant offline loading, asset caching, and resilience on poor connections.
 
-const CACHE_NAME = 'quran-platform-v4.1';
+const CACHE_NAME = 'quran-platform-v4.2';
 const CORE_ASSETS = [
   './',
   './index.html',
   './manifest.json',
   './favicon.ico?v=4.0',
   './assets/logo.svg?v=4.0',
-  './js/app.min.js?v=4.1',
-  './js/secondary.min.js?v=4.1',
-  './css/icons-extra.min.css?v=4.1',
+  './js/app.min.js?v=4.2',
+  './js/secondary.min.js?v=4.2',
+  './css/icons-extra.min.css?v=4.2',
   './assets/fonts/tajawal-400-ar.woff2',
   './assets/fonts/tajawal-700-ar.woff2',
   './assets/favicon-32.png?v=4.0',
@@ -30,12 +30,32 @@ const MEDIA_HOST_MARKERS = [
   'way2quran.com'
 ];
 
+function fetchWithTimeout(request, timeoutMs = 4000) {
+  if (typeof AbortController === 'undefined') return fetch(request);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(request, { signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
+function isImmutableStaticRequest(url) {
+  const path = url.pathname;
+  if (url.search && /[?&]v=\d+\.\d+/i.test(url.search)) return true;
+  if (/\.(woff2?|ttf|otf|png|jpg|jpeg|svg|ico|webp)$/i.test(path)) return true;
+  if (path.endsWith('/manifest.json')) return true;
+  return false;
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(CORE_ASSETS).catch((err) => {
-        console.warn('Some core assets failed to pre-cache:', err);
-      });
+      // Cache each core asset independently so one slow/failed file on 2G doesn't drop the rest
+      return Promise.allSettled(
+        CORE_ASSETS.map((assetUrl) =>
+          fetchWithTimeout(new Request(assetUrl, { cache: 'reload' }), 8000)
+            .then((res) => (res && res.ok ? cache.put(assetUrl, res) : null))
+            .catch(() => null)
+        )
+      );
     }).then(() => self.skipWaiting())
   );
 });
@@ -76,35 +96,35 @@ self.addEventListener('fetch', (event) => {
   // For Quranic text API (api.alquran.cloud): Cache-first (Quran text never changes)
   if (url.origin.includes('api.alquran.cloud')) {
     event.respondWith(
-      caches.open(CACHE_NAME).then((cache) => {
-        return cache.match(request).then((cachedResponse) => {
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(request).then((cachedResponse) => {
           if (cachedResponse) return cachedResponse;
-          return fetch(request).then((networkResponse) => {
+          return fetchWithTimeout(request, 6500).then((networkResponse) => {
             if (networkResponse && networkResponse.status === 200) {
               cache.put(request, networkResponse.clone());
             }
             return networkResponse;
           });
-        });
-      })
+        })
+      )
     );
     return;
   }
 
-  // For external CDN font/icon assets: Stale-While-Revalidate
+  // For external CDN font/icon assets: Stale-While-Revalidate with timeout protection
   if (url.origin.includes('cdnjs') || url.origin.includes('fonts.googleapis') || url.origin.includes('fonts.gstatic')) {
     event.respondWith(
-      caches.open(CACHE_NAME).then((cache) => {
-        return cache.match(request).then((cachedResponse) => {
-          const fetchPromise = fetch(request).then((networkResponse) => {
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(request).then((cachedResponse) => {
+          const fetchPromise = fetchWithTimeout(request, 4500).then((networkResponse) => {
             if (networkResponse && networkResponse.status === 200) {
               cache.put(request, networkResponse.clone());
             }
             return networkResponse;
           }).catch(() => cachedResponse);
           return cachedResponse || fetchPromise;
-        });
-      })
+        })
+      )
     );
     return;
   }
@@ -114,22 +134,45 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin code/styles/HTML/assets: Network-first with cache fallback
-  // Prevents mixed stale CSS/JS from previous deployments while keeping offline support.
+  // Same-origin versioned static bundles, fonts & icons: Cache-First for instant weak-network boot
+  if (isImmutableStaticRequest(url)) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(request).then((cachedResponse) => {
+          if (cachedResponse) return cachedResponse;
+          return fetchWithTimeout(request, 7000).then((networkResponse) => {
+            if (networkResponse && networkResponse.status === 200) {
+              cache.put(request, networkResponse.clone());
+            }
+            return networkResponse;
+          });
+        })
+      )
+    );
+    return;
+  }
+
+  // Same-origin HTML navigation: 1.4s fast network timeout -> immediate cache fallback + background update
   event.respondWith(
-    fetch(request).then((response) => {
-      if (response && response.status === 200) {
-        const copy = response.clone();
-        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-      }
-      return response;
-    }).catch(() => {
-      return caches.match(request).then((cached) => {
-        if (cached) return cached;
-        if (request.mode === 'navigate') {
-          return caches.match('./index.html');
+    caches.open(CACHE_NAME).then(async (cache) => {
+      const cached = (await cache.match(request)) || (request.mode === 'navigate' ? await cache.match('./index.html') : null);
+      const networkPromise = fetch(request).then((response) => {
+        if (response && response.ok) {
+          cache.put(request, response.clone());
+          return response;
         }
+        return cached || response;
       });
+      event.waitUntil(networkPromise.catch(() => null));
+
+      if (!cached) {
+        return networkPromise;
+      }
+
+      return Promise.race([
+        networkPromise.catch(() => cached),
+        new Promise((resolve) => setTimeout(() => resolve(cached), 1400))
+      ]);
     })
   );
 });
